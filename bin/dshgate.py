@@ -23,6 +23,10 @@ import tornado.web
 import tornado.websocket
 
 TOKEN_FILE = Path.home() / ".dshweb" / "token"
+TRUSTED_HOST = os.environ.get("DSH_TRUSTED_HOST", "aihub-run.gitcode.com")
+# jupyter-server-proxy 会拦截 /proxy/<port>/api/* （403 forbidden），
+# 所以在本地多挂一层前缀 /d：浏览器请求 /proxy/3090/d/api/... → 网关剥掉 /d → dsh 看到 /api/...
+PREFIX = os.environ.get("DSH_GATE_PREFIX", "/d")
 UPSTREAM = 3081
 _COOKIE: str | None = None
 _COOKIE_TS = 0.0
@@ -44,7 +48,8 @@ def _login(force: bool = False) -> str:
             return _COOKIE
         tok = _token()
         try:
-            r = requests.get(f"http://127.0.0.1:{UPSTREAM}/?token={tok}", allow_redirects=False, timeout=5)
+            r = requests.get(f"http://127.0.0.1:{UPSTREAM}/?token={tok}",
+                             headers={"Host": TRUSTED_HOST}, allow_redirects=False, timeout=5)
             sc = r.headers.get("Set-Cookie", "")
             if sc:
                 _COOKIE = sc.split(";")[0]
@@ -57,14 +62,17 @@ def _login(force: bool = False) -> str:
 class Both(tornado.websocket.WebSocketHandler):
     async def _go(self, method: str):
         cookie = _login()
-        url = f"http://127.0.0.1:{UPSTREAM}{self.request.uri}"
-        headers = {"Cookie": cookie} if cookie else {}
-        # 注意：不要转发 Origin/Referer/Host —— dsh 的 browser-trust fence 会按 Host 比对，
-        # 直接跟着 127.0.0.1 的 Host 走、去掉 Origin，才不会 401/403。
-        for h in ("accept", "content-type", "user-agent", "accept-language"):
-            v = self.request.headers.get(h)
-            if v:
-                headers[h] = v
+        uri = self.request.uri
+        if PREFIX and (uri == PREFIX or uri.startswith(PREFIX + "/") or uri.startswith(PREFIX + "?")):
+            uri = uri[len(PREFIX):] or "/"
+        url = f"http://127.0.0.1:{UPSTREAM}{uri}"
+        # 全量透传请求头（dsh 的 API 可能依赖自定义头），只剔除 hop-by-hop 和 Host
+        hop = {"host", "connection", "content-length", "transfer-encoding",
+               "accept-encoding", "upgrade", "keep-alive", "proxy-connection"}
+        headers = {k: v for k, v in self.request.headers.items() if k.lower() not in hop}
+        headers["Host"] = TRUSTED_HOST
+        if cookie:
+            headers["Cookie"] = cookie
         loop = asyncio.get_running_loop()
         try:
             resp = await loop.run_in_executor(
@@ -110,7 +118,12 @@ class Both(tornado.websocket.WebSocketHandler):
         tok = _token()
         sep = "&" if "?" in self.request.uri else "?"
         url = f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}{sep}token={tok}" if tok else f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}"
-        headers = {"Cookie": cookie} if cookie else {}
+        headers = {"Host": TRUSTED_HOST}
+        if cookie:
+            headers["Cookie"] = cookie
+        origin = self.request.headers.get("Origin")
+        if origin:
+            headers["Origin"] = origin
         proto = self.request.headers.get("Sec-WebSocket-Protocol")
         if proto:
             headers["Sec-WebSocket-Protocol"] = proto

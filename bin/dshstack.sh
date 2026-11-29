@@ -8,7 +8,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
 PORT="${DSHWEB_PORT:-3081}"
 GATE_PORT="${DSHGATE_PORT:-3091}"
 NID="${DSHWEB_NID:-a2806ac0991d466f81a2875795850efa}"
-HOST="${DSHWEB_HOST:-aihub-run.gitcode.com}"
+HOST="${DSHWEB_HOST:-dsh.zhongmengdong.tech}"
 STATE="$HOME/.dshweb"
 mkdir -p "$STATE"
 TOKEN_FILE="$STATE/token"
@@ -22,14 +22,14 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOOP_LOG"; }
 alive_port() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 start_web() {
-  local url="https://$HOST/online-action/$NID/proxy/$PORT/"
+  local url="https://$HOST/"
   setsid nohup dsh --profile web --no-open --port "$PORT" \
     --public-url "$url" --trusted-host "$HOST" --trusted-host "127.0.0.1:$PORT" \
     > "$WEB_LOG" 2>&1 < /dev/null &
   for _ in $(seq 1 40); do
     if grep -q 'token=' "$WEB_LOG" 2>/dev/null; then
       grep -oE 'token=[A-Za-z0-9_-]+' "$WEB_LOG" | head -1 | cut -d= -f2 > "$TOKEN_FILE"
-      echo "https://$HOST/online-action/$NID/proxy/$GATE_PORT/" > "$URL_FILE"
+      echo "https://$HOST/" > "$URL_FILE"
       log "dsh web up, token $(cut -c1-8 "$TOKEN_FILE")..., 固定入口写 $URL_FILE"
       return 0
     fi
@@ -48,12 +48,29 @@ start_gate() {
   alive_port "$GATE_PORT" && log "gateway up :$GATE_PORT" || log "gateway 启动失败"
 }
 
+ensure_tunnel() {
+  local cf=/opt/atomgit/tunnel/cloudflared
+  [ -x "$cf" ] || {
+    mkdir -p /opt/atomgit/tunnel
+    curl -fsSL --max-time 200 -o "$cf" \
+      https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
+      && chmod +x "$cf" || { log "cloudflared 下载失败"; return 1; }
+  }
+  [ -f "$HOME/.cloudflared/cert.pem" ] || { log "缺少 Cloudflare 凭据（.cloudflared）"; return 1; }
+  pgrep -f "tunnel --url" >/dev/null 2>&1 && return 0
+  setsid nohup "$cf" tunnel --url "http://127.0.0.1:$PORT" run dsh1 \
+    > "$STATE/cf.log" 2>&1 < /dev/null &
+  sleep 3
+  log "cloudflared 隧道已启动"
+}
+
 watch() {
   while true; do
     if ! alive_port "$PORT"; then
       log "dsh web 不在，拉起"
       start_web || true
     fi
+    ensure_tunnel || true
     if ! alive_port "$GATE_PORT"; then
       log "gateway 不在，拉起"
       start_gate || true
