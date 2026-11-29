@@ -135,7 +135,7 @@ docs/DEEP_REVIEW.md     故障注入与深度评审记录（含实测数字）
 ## 固定入口（无需 token，断线自动重连）
 
 ```
-https://aihub-run.gitcode.com/online-action/<notebook_id>/proxy/3090/
+https://aihub-run.gitcode.com/online-action/<notebook_id>/proxy/3091/
 ```
 
 链路：
@@ -166,3 +166,11 @@ https://aihub-run.gitcode.com/online-action/<notebook_id>/proxy/3090/
 | `bin/dshstack.sh` | 看门狗：dsh web(3081) + 网关(3090)，10 秒体检 |
 | `bin/30-dshweb.sh` | 开机钩子：仓库、wrapper、拉起 stack |
 | `assets/dsh-parts/` | Node 24 + dsh 依赖分片（10×~19MB），npm 兜底 |
+
+## 为什么是 302 而不是反向代理
+
+dsh 有 browser-trust fence（按 Origin/Host 校验）和会话 cookie。两跳反向代理会让 Host
+和 cookie 对不上，表现就是页面一直 `reconnecting`（403/401）。
+
+所以固定入口只做一次 302：`/proxy/3091/` → `/proxy/3081/?token=<当前>`，
+让浏览器直连 dsh 自己的端口，fence 和 WebSocket 都是原生行为。见 `bin/dshredirect.py`。

@@ -6,7 +6,7 @@ set -uo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
 
 PORT="${DSHWEB_PORT:-3081}"
-GATE_PORT="${DSHGATE_PORT:-3090}"
+GATE_PORT="${DSHGATE_PORT:-3091}"
 NID="${DSHWEB_NID:-a2806ac0991d466f81a2875795850efa}"
 HOST="${DSHWEB_HOST:-aihub-run.gitcode.com}"
 STATE="$HOME/.dshweb"
@@ -42,8 +42,8 @@ start_web() {
 start_gate() {
   local py=/opt/venv/bin/python
   [ -x "$py" ] || py=/usr/local/python3.11/bin/python3
-  setsid nohup "$py" "$HOME/cann_infinite/bin/dshgate.py" --listen "$GATE_PORT" --upstream "$PORT" \
-    > "$GATE_LOG" 2>&1 < /dev/null &
+  setsid nohup "$py" "$HOME/cann_infinite/bin/dshredirect.py" --listen "$GATE_PORT" --upstream "$PORT" \
+    --prefix "https://$HOST/online-action/$NID/proxy/" > "$GATE_LOG" 2>&1 < /dev/null &
   sleep 2
   alive_port "$GATE_PORT" && log "gateway up :$GATE_PORT" || log "gateway 启动失败"
 }
@@ -74,7 +74,7 @@ case "${1:-start}" in
   _loop) watch ;;
   stop)
     [ -f "$STATE/stack.pid" ] && kill "$(cat "$STATE/stack.pid")" 2>/dev/null; rm -f "$STATE/stack.pid"
-    P2="dsh""gate"; pkill -f "$P2" 2>/dev/null
+    P2="dsh""gate"; pkill -f "$P2" 2>/dev/null; P2b="dsh""redirect"; pkill -f "$P2b" 2>/dev/null
     P3="profile ""web"; pkill -f "$P3" 2>/dev/null
     echo stopped
     ;;

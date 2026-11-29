@@ -59,7 +59,9 @@ class Both(tornado.websocket.WebSocketHandler):
         cookie = _login()
         url = f"http://127.0.0.1:{UPSTREAM}{self.request.uri}"
         headers = {"Cookie": cookie} if cookie else {}
-        for h in ("accept", "content-type", "user-agent", "accept-language", "origin", "referer"):
+        # 注意：不要转发 Origin/Referer/Host —— dsh 的 browser-trust fence 会按 Host 比对，
+        # 直接跟着 127.0.0.1 的 Host 走、去掉 Origin，才不会 401/403。
+        for h in ("accept", "content-type", "user-agent", "accept-language"):
             v = self.request.headers.get(h)
             if v:
                 headers[h] = v
@@ -84,6 +86,10 @@ class Both(tornado.websocket.WebSocketHandler):
         self.finish(resp.content)
 
     async def get(self):
+        # WebSocketHandler 的握手逻辑就在 get() 里，覆盖后必须显式交还给它
+        if self.request.headers.get("Upgrade", "").lower() == "websocket":
+            await super().get()
+            return
         await self._go("GET")
 
     async def post(self):
@@ -101,7 +107,9 @@ class Both(tornado.websocket.WebSocketHandler):
 
     async def open(self):
         cookie = _login()
-        url = f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}"
+        tok = _token()
+        sep = "&" if "?" in self.request.uri else "?"
+        url = f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}{sep}token={tok}" if tok else f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}"
         headers = {"Cookie": cookie} if cookie else {}
         proto = self.request.headers.get("Sec-WebSocket-Protocol")
         if proto:
