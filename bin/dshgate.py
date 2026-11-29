@@ -59,7 +59,7 @@ def _login(force: bool = False) -> str:
         tok = _token()
         try:
             r = requests.get(f"http://127.0.0.1:{UPSTREAM}/?token={tok}",
-                             headers={"Host": TRUSTED_HOST}, allow_redirects=False, timeout=5)
+                             allow_redirects=False, timeout=5)
             sc = r.headers.get("Set-Cookie", "")
             if sc:
                 _COOKIE = sc.split(";")[0]
@@ -81,7 +81,9 @@ class Both(tornado.websocket.WebSocketHandler):
         hop = {"host", "connection", "content-length", "transfer-encoding",
                "accept-encoding", "upgrade", "keep-alive", "proxy-connection"}
         headers = {k: v for k, v in self.request.headers.items() if k.lower() not in hop}
-        headers["Host"] = TRUSTED_HOST
+        for h in ("origin", "referer"):
+            if h in headers:
+                headers[h] = f"http://127.0.0.1:{UPSTREAM}"
         if cookie:
             headers["Cookie"] = cookie
         loop = asyncio.get_running_loop()
@@ -140,12 +142,12 @@ class Both(tornado.websocket.WebSocketHandler):
         tok = _token()
         sep = "&" if "?" in self.request.uri else "?"
         url = f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}{sep}token={tok}" if tok else f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}"
-        headers = {"Host": TRUSTED_HOST}
+        headers = {}
         if cookie:
             headers["Cookie"] = cookie
         origin = self.request.headers.get("Origin")
         if origin:
-            headers["Origin"] = origin
+            headers["Origin"] = f"http://127.0.0.1:{UPSTREAM}"
         proto = self.request.headers.get("Sec-WebSocket-Protocol")
         if proto:
             headers["Sec-WebSocket-Protocol"] = proto
