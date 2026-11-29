@@ -1,0 +1,714 @@
+"""守护进程：盯着 Notebook 状态，一关就重新拉起，起来就注入恢复脚本。
+
+状态机（服务端只给这几种）：
+    -1 default(未创建) / 0 starting / 1 open / 2 closed / 3 error
+    2/-1/3  ->  POST /aihub/api/v1/notebook  (回放"激活")
+    0        ->  等
+    1        ->  检查 .boot_id，不等于本代 gen 就跑 bootstrap
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .client import (STATUS_LABEL, AiHubClient, ApiError, AuthExpired,
+                     dump_cookies, load_cookies, load_session)
+from .jupyter import Jupyter
+from .kernel import KernelExec
+
+log = logging.getLogger("labctl.supervisor")
+
+GEN_KEYS = (
+    "notebook_id",
+    "instance_id",
+    "pod_name",
+    "pod_id",
+    "session_id",
+    "start_time",
+    "started_at",
+    "start_at",
+)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _fmt(ts: float | None) -> str:
+    if not ts:
+        return "-"
+    return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _walk_urls(obj: Any, acc: list[str]) -> None:
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _walk_urls(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_urls(v, acc)
+    elif isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith(("http://", "https://")) and any(
+            k in s for k in ("jupyter", "/lab", "/tree", "notebook", "token=")
+        ):
+            acc.append(s)
+
+
+class Supervisor:
+    def __init__(self, cfg: dict, root: Path):
+        self.cfg = cfg
+        self.root = root
+        self.state_dir = (root / cfg.get("state", {}).get("dir", "state")).resolve()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_file = self.state_dir / "state.json"
+        self.events_file = self.state_dir / "events.jsonl"
+        self.state: dict = self._load_state()
+
+        api = cfg.get("api", {})
+        cookie_path = root / cfg.get("auth", {}).get("cookies", "state/cookies.json")
+        session_path = root / "state" / "session.json"
+        token = None
+        refresh_token = None
+        if session_path.exists():
+            _sess = json.loads(session_path.read_text(encoding="utf-8"))
+            cookies = _sess.get("cookies") or {}
+            token = _sess.get("access_token")
+            refresh_token = _sess.get("refresh_token")
+        elif Path(cookie_path).exists():
+            cookies = load_cookies(cookie_path)
+        else:
+            cookies = {}
+        if not cookies:
+            raise SystemExit(f"缺少登录态: {cookie_path}，先跑 `labctl login`")
+        self.cookies = cookies
+        self.cookie_path = Path(cookie_path)
+        self.client = AiHubClient(
+            base=api.get("base", "https://gitcode.com"),
+            origin=api.get("origin", "https://gitcode.com"),
+            cookies=cookies,
+            timeout=int(api.get("timeout", 30)),
+            user_agent=api.get("user_agent"),
+            access_token=token,
+            refresh_token=refresh_token,
+        )
+        self.session_path = session_path
+
+        nb = cfg.get("notebook", {})
+        self.poll = float(nb.get("poll_interval", 20))
+        self.start_timeout = float(nb.get("start_timeout", 600))
+        self.cooldown_base = float(nb.get("cooldown", 90))
+        self.replay_file = root / nb.get("start_request", "state/start_request.json")
+        self.payload_file = root / nb.get("payload", "state/start_payload.json")
+        self.auto_start = bool(nb.get("auto_start", True))
+
+        bs = cfg.get("bootstrap", {})
+        self.boot_mode = bs.get("mode", "auto")
+        self.boot_cmd_tpl = bs.get(
+            "command", "BOOT_GEN='{gen}' bash /opt/atomgit/restore/bootstrap.sh"
+        )
+        self.marker_path = bs.get("marker", ".boot_id")
+        self.boot_timeout = float(bs.get("timeout", 900))
+        self.local_script = bs.get("local_script")
+        sy = cfg.get("sync", {})
+        self.sync_enabled = bool(sy.get("enabled", True))
+        self.sync_interval = float(sy.get("interval", 180))
+        self.sync_dir = (root / sy.get("dir", "state/userdata"))
+        self.sync_dir.mkdir(parents=True, exist_ok=True)
+        self.sync_use_artifact = bool(sy.get("use_artifact", False))   # 离线兜底才回传 177MB 分片
+        self._last_sync = 0.0
+        self._restored_at = 0.0
+        self.lab_base_override = bs.get("lab_base_url")
+        self.token_override = bs.get("token")
+        self._last_auth_warn = 0.0
+        # bootstrap 放后台线程，避免"注入脚本"阻塞状态轮询（否则会漏掉关机事件）
+        self._boot_thread: threading.Thread | None = None
+        self._boot_gen: str | None = None
+        self._current_gen: str | None = None
+
+    # ---------------- 状态持久化 ----------------
+    def _load_state(self) -> dict:
+        if self.state_file.exists():
+            try:
+                return json.loads(self.state_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                log.warning("state.json 损坏，重建")
+        return {"epoch": 0, "booted_gen": None, "last_status": None, "opens": [], "starts": 0}
+
+    def _save_state(self) -> None:
+        self.state_file.write_text(
+            json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def _event(self, **kw) -> None:
+        kw["ts"] = _now()
+        kw["t"] = _fmt(kw["ts"])
+        with self.events_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(kw, ensure_ascii=False) + "\n")
+
+    # ---------------- 状态归一 ----------------
+    @staticmethod
+    def _status_of(raw: dict) -> int:
+        s = raw.get("status", -1)
+        try:
+            return int(s)
+        except (TypeError, ValueError):
+            return {"running": 1, "open": 1, "stopped": 2, "closed": 2}.get(str(s).lower(), -1)
+
+    def _gen(self, raw: dict) -> str:
+        parts = [f"{k}={raw[k]}" for k in GEN_KEYS if raw.get(k) not in (None, "", 0)]
+        return "|".join(parts) if parts else "gen-unknown"
+
+    # ---------------- 启动 ----------------
+    def _start_payload(self) -> dict | None:
+        for p in (self.payload_file, self.replay_file):
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if p is self.payload_file:
+                    return data.get("body", data)
+                body = data.get("body")
+                if isinstance(body, str):
+                    try:
+                        return json.loads(body)
+                    except json.JSONDecodeError:
+                        return None
+                return body
+        return None
+
+    @staticmethod
+    def _build_payload(raw: dict) -> dict | None:
+        ds = raw.get("default_setting") or {}
+        p = {
+            "flavor_id": ds.get("flavor_id") or raw.get("flavor_id"),
+            "image_id": ds.get("image_id") or raw.get("image_id"),
+            "calculation_type": ds.get("calculation_type") or raw.get("calculation_type") or 1,
+            "is_default": 1,
+        }
+        return p if p["flavor_id"] and p["image_id"] else None
+
+    def _do_start(self, raw: dict) -> bool:
+        try:
+            op = self.client.enable_operation()
+            if op.get("enable") is False or op.get("enabled") is False:
+                reason = op.get("message") or op.get("reason") or "平台拒绝激活"
+                log.error("平台不允许激活: %s", reason)
+                self.state["blocked_until"] = _now() + 1800
+                self._save_state()
+                self._event(action="start_blocked", reason=str(reason)[:200])
+                return False
+        except AuthExpired:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.debug("enable_operation 不可用: %s", e)
+
+        try:
+            if self.replay_file.exists():
+                captured = json.loads(self.replay_file.read_text(encoding="utf-8"))
+                self.client.replay(captured)
+                log.info("已回放激活请求 (capture)")
+            else:
+                payload = self._start_payload() or self._build_payload(raw)
+                if payload is None:
+                    log.error("没有启动参数，且 detail 里也拼不出（缺 flavor_id/image_id）")
+                    return False
+                self.client.start(payload)
+                log.info("已发送启动请求 (payload)")
+        except ApiError as e:
+            log.error("启动失败: %s", e)
+            self._event(action="start_failed", error=str(e)[:300])
+            self.state["fail_streak"] = int(self.state.get("fail_streak", 0)) + 1
+            backoff = min(self.cooldown_base * (2 ** (self.state["fail_streak"] - 1)), 1800)
+            self.state["blocked_until"] = _now() + backoff
+            self._save_state()
+            return False
+
+        self.state["starts"] = int(self.state.get("starts", 0)) + 1
+        self.state["fail_streak"] = 0
+        self.state["last_start_ts"] = _now()
+        self._save_state()
+        self._event(action="start_sent", notebook_id=raw.get("notebook_id"))
+        return True
+
+    # ---------------- bootstrap ----------------
+    def _discover_lab(self, raw: dict) -> tuple[str | None, str | None]:
+        if self.lab_base_override:
+            return self.lab_base_override, self.token_override
+        cache = self.state_dir / "lab_endpoint.json"
+        if cache.exists():
+            try:
+                js = json.loads(cache.read_text(encoding="utf-8"))
+                if js.get("base_url"):
+                    return js["base_url"], js.get("token") or self.token_override
+            except Exception:  # noqa: BLE001
+                pass
+        urls: list[str] = []
+        _walk_urls(raw, urls)
+        for u in urls:
+            token = None
+            if "token=" in u:
+                token = u.split("token=", 1)[1].split("&")[0]
+            return u, token or self.token_override
+        return None, self.token_override
+
+    def _bootstrap(self, raw: dict, gen: str) -> bool:
+        if self.boot_mode == "off":
+            self.state["booted_gen"] = gen
+            self._save_state()
+            return True
+
+        base, token = self._discover_lab(raw)
+        if not base:
+            log.warning("拿不到 Jupyter 地址：检查 detail.access_url 或配 bootstrap.lab_base_url")
+            self._event(action="bootstrap_no_endpoint")
+            return False
+
+        jp = Jupyter(base, token)
+        deadline = _now() + self.boot_timeout
+        while _now() < deadline:
+            if self._current_gen != gen:
+                log.info("实例已换代，放弃本代 bootstrap (%s)", gen)
+                return False
+            if jp.ready():
+                break
+            time.sleep(5)
+        else:
+            log.warning("等待 Jupyter 就绪超时")
+            self._event(action="bootstrap_timeout")
+            return False
+
+        # 本代是否已执行过（marker 在容器里，盘被清就自然没了）
+        marker = ""
+        try:
+            from .kernel import KernelExec
+
+            marker = KernelExec(base, self.cookies).shell(
+                "cat /opt/atomgit/.labctl/boot_id 2>/dev/null"
+            )[1].strip()
+        except Exception as e:  # noqa: BLE001
+            log.debug("读 marker 失败: %s", e)
+        if marker == gen:
+            log.info("本代已 bootstrap 过 (%s)", gen)
+            self.state["booted_gen"] = gen
+            self._save_state()
+            return True
+
+        ok = False
+        for attempt in range(1, 4):
+            try:
+                ok, out = self._run_bootstrap(base, token, gen)
+            except Exception as e:  # noqa: BLE001
+                log.warning("bootstrap 第 %s 次异常: %s", attempt, e)
+                ok = False
+            if ok:
+                self.state["boot_fail"] = 0
+                break
+            log.warning("bootstrap 第 %s 次失败，30s 后重试", attempt)
+            time.sleep(30)
+        if ok and self.sync_enabled:
+            try:
+                self._sync_restore(base)
+            except Exception as e:  # noqa: BLE001
+                log.warning("状态恢复失败: %s", e)
+        if ok:
+            self.state["booted_gen"] = gen
+            self.state["last_boot_ts"] = _now()
+            self._save_state()
+            self._event(action="bootstrap", gen=gen)
+        else:
+            # 连续失败就退避，别每 20 秒重灌一次
+            fails = int(self.state.get("boot_fail", 0)) + 1
+            self.state["boot_fail"] = fails
+            self.state["boot_blocked_until"] = _now() + min(60 * (2 ** (fails - 1)), 900)
+            self._save_state()
+            self._event(action="bootstrap_failed", gen=gen, fails=fails)
+        return ok
+
+    def _run_bootstrap(self, base: str, token: str | None, gen: str) -> tuple[bool, str]:
+        """本地脚本优先（不依赖容器里有没有文件），否则用配置里的命令。"""
+        if self.local_script:
+            import base64
+
+            boot = (self.root / self.local_script).resolve()
+            sync = (self.root / "container" / "state_sync.sh").resolve()
+            boot_b64 = base64.b64encode(boot.read_bytes()).decode()
+            sync_b64 = base64.b64encode(sync.read_bytes()).decode() if sync.exists() else ""
+            cmds = [
+                "mkdir -p /opt/atomgit/.labctl /opt/atomgit/labstate",
+                f"python3 -c \"import base64,pathlib;pathlib.Path('/opt/atomgit/.labctl/boot.sh')"
+                f".write_bytes(base64.b64decode('{boot_b64}'))\"",
+                "bash -n /opt/atomgit/.labctl/boot.sh",
+            ]
+            if sync_b64:
+                cmds.insert(2, f"python3 -c \"import base64,pathlib;pathlib.Path('/opt/atomgit/labstate/state_sync.sh')"
+                               f".write_bytes(base64.b64decode('{sync_b64}'))\"")
+            cmds += [
+                f"BOOT_GEN='{gen}' bash /opt/atomgit/.labctl/boot.sh",
+                f"printf '%s' '{gen}' > /opt/atomgit/.labctl/boot_id",
+            ]
+            log.info("上传并执行本地脚本: %s", boot.name)
+            return self._run_remote(base, token, " && ".join(cmds))
+        cmd = self.boot_cmd_tpl.format(gen=gen)
+        log.info("注入 bootstrap: %s", cmd)
+        return self._run_remote(base, token, cmd)
+
+    def _run_remote(self, base: str, token: str | None, cmd: str) -> tuple[bool, str]:
+        """优先 kernel 通道（稳定），失败退回终端 WebSocket。"""
+        try:
+            from .kernel import KernelExec
+
+            k = KernelExec(base, self.cookies, fresh=True)   # 专用内核，不阻塞用户的 cell
+            try:
+                rc, out = k.shell(cmd, timeout=min(self.boot_timeout, 1200))
+            finally:
+                k.close()
+            return rc == 0, out
+        except Exception as e:  # noqa: BLE001
+            log.debug("kernel 通道不可用（%s），退回终端", e)
+        jp = Jupyter(base, token)
+        return True, jp.run(cmd, timeout=min(self.boot_timeout, 600))
+
+    # ---------------- 用户态同步 ----------------
+    def _container_request(self, method: str, base: str, path: str, **kw):
+        import requests
+
+        from .jupyter import normalize_base
+
+        sess = requests.Session()
+        sess.headers["User-Agent"] = "Mozilla/5.0 labctl"
+        for k, v in self.cookies.items():
+            sess.cookies.set(k, v)
+        root_url = normalize_base(base)          # access_url 带 /lab，不剥掉会拿到 JupyterLab 的 HTML
+        return sess.request(method, f"{root_url}/api/contents/{path}", timeout=120, **kw)
+
+    def _push_file(self, base: str, local, remote: str, k) -> bool:
+        """PUT 到 /api/contents；被 WAF 413 时退回到内核写文件。"""
+        import base64 as b64mod
+        import time as _t
+
+        data = local.read_bytes()
+        payload = b64mod.b64encode(data).decode()
+        for attempt in range(3):
+            try:
+                r = self._container_request("PUT", base, remote,
+                                            json={"type": "file", "format": "base64", "content": payload})
+                if r.status_code < 400:
+                    return True
+                log.warning("PUT %s -> %s（第 %s 次）", remote, r.status_code, attempt + 1)
+            except Exception as e:  # noqa: BLE001
+                log.warning("PUT %s 异常: %s", remote, e)
+            _t.sleep(10 * (attempt + 1))
+        # 兜底：内核里分块写（单条 WS 消息有大小限制，切 30KB）
+        try:
+            dest = f"/opt/atomgit/{remote}"
+            k.exec(f"import pathlib; p=pathlib.Path({dest!r}); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b'')",
+                   timeout=60)
+            for i in range(0, len(data), 30000):
+                part = b64mod.b64encode(data[i:i + 30000]).decode()
+                k.exec(f"import base64,pathlib; pathlib.Path({dest!r}).open('ab').write(base64.b64decode({part!r}))",
+                       timeout=60)
+            log.info("已用内核通道分块写入 %s（%s 字节）", remote, len(data))
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.error("写入 %s 失败: %s", remote, e)
+            return False
+
+    def _sync_restore(self, base: str) -> None:
+        """把本地快照推回容器并解包、补装 pip 包。"""
+        import base64 as b64mod
+
+        tar = self.sync_dir / "userdata.tar.gz"
+        pipf = self.sync_dir / "pip.txt"
+        if not tar.exists():
+            log.info("本地没有快照，跳过恢复")
+            return
+        basef = self.sync_dir / "baseline.txt"
+        deltaf = self.sync_dir / "delta.txt"
+        try:
+            deltaf.write_text(self._pip_delta(pipf, basef), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            log.warning("计算 pip 增量失败: %s", e)
+        k = KernelExec(base, self.cookies, fresh=True)
+        try:
+            for local, remote in ((tar, "labstate/userdata.tar.gz"), (pipf, "labstate/pip.txt"),
+                                  (basef, "labstate/baseline.txt"), (deltaf, "labstate/delta.txt")):
+                if local.exists():
+                    self._push_file(base, local, remote, k)
+
+            parts = sorted(self.sync_dir.glob("opt-dsh.part-*")) if self.sync_use_artifact else []
+            if parts:
+                log.info("上传 dsh 分片 %s 个（共 %.0fMB）", len(parts),
+                         sum(p.stat().st_size for p in parts) / 1048576)
+                for p in parts:
+                    self._push_file(base, p, f"labstate/{p.name}", k)
+                k.shell("cat /opt/atomgit/labstate/opt-dsh.part-* > /tmp/opt-dsh.tar.gz && "
+                        "tar -C / -xzpf /tmp/opt-dsh.tar.gz && rm -f /tmp/opt-dsh.tar.gz; "
+                        "sudo -n ln -sf /usr/local/node-v20.18.0/bin/node /usr/local/bin/node; "
+                        "sudo -n ln -sf /usr/local/node-v20.18.0/bin/npm /usr/local/bin/npm; "
+                        "sudo -n ln -sf /usr/local/node-v20.18.0/bin/dsh /usr/local/bin/dsh", timeout=600)
+
+            rc, out = k.shell("bash /opt/atomgit/labstate/state_sync.sh restore", timeout=600)
+            log.info("恢复完成 rc=%s %s", rc, (out or "")[-200:].replace("\n", " "))
+            self._restored_at = _now()
+        finally:
+            k.close()
+
+    @staticmethod
+    def _pip_delta(pipf, basef) -> str:
+        """按包名比较，忽略 @ file:// 这种本地直装条目。"""
+        def names(path):
+            out = set()
+            if not path.exists():
+                return out
+            for line in path.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or " @ " in s:
+                    continue
+                for sep in ("==", ">=", "<=", "~=", "!="):
+                    if sep in s:
+                        s = s.split(sep)[0]
+                        break
+                out.add(s.lower())
+            return out
+
+        base = names(basef)
+        lines = []
+        if pipf.exists():
+            for line in pipf.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or " @ " in s:
+                    continue
+                n = s
+                for sep in ("==", ">=", "<=", "~=", "!="):
+                    if sep in n:
+                        n = n.split(sep)[0]
+                        break
+                if n.lower() not in base and re.match(r"^[A-Za-z0-9_.\-]+==\d", s):
+                    lines.append(s)
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    def _sync_pull(self, base: str) -> None:
+        """容器内打快照 -> 拉到本地 state/userdata。"""
+        import base64 as b64mod
+
+        k = KernelExec(base, self.cookies, fresh=True)
+        try:
+            k.shell("bash /opt/atomgit/labstate/state_sync.sh collect", timeout=600)
+        finally:
+            k.close()
+        for remote, name in (("labstate/opt-dsh.tar.gz", "opt-dsh.tar.gz"),
+                             ("labstate/userdata.tar.gz", "userdata.tar.gz"),
+                             ("labstate/pip.txt", "pip.txt"),
+                             ("labstate/baseline.txt", "baseline.txt"),
+                             ("labstate/meta.json", "meta.json")):
+            r = self._container_request("GET", base, remote, params={"content": 1, "format": "base64"})
+            if r.status_code != 200:
+                log.debug("拉取 %s 失败 %s", remote, r.status_code)
+                continue
+            content = r.json().get("content") or ""
+            dst = self.sync_dir / name
+            if dst.exists() and dst.stat().st_size > 0:
+                dst.with_suffix(dst.suffix + ".bak").write_bytes(dst.read_bytes())
+            dst.write_bytes(b64mod.b64decode(content))
+        # 大文件按分片拉
+        try:
+            r = self._container_request("GET", base, "labstate", params={"content": 1})
+            if r.status_code == 200:
+                names = [e["name"] for e in (r.json().get("content") or []) if e["name"].startswith("opt-dsh.part-")]
+                for name in sorted(names):
+                    rr = self._container_request("GET", base, f"labstate/{name}", params={"content": 1, "format": "base64"})
+                    if rr.status_code == 200:
+                        (self.sync_dir / name).write_bytes(b64mod.b64decode(rr.json().get("content") or ""))
+                if names:
+                    log.info("已拉取 dsh 分片 %s 个", len(names))
+        except Exception as e:  # noqa: BLE001
+            log.warning("拉取 dsh 分片失败: %s", e)
+
+        self._last_sync = _now()
+        tar = self.sync_dir / "userdata.tar.gz"
+        log.info("已同步用户态快照 %s MB", round(tar.stat().st_size / 1048576, 2) if tar.exists() else 0)
+
+    def _persist_session(self, js: dict) -> None:
+        try:
+            data = json.loads(self.session_path.read_text(encoding="utf-8")) if self.session_path.exists() else {}
+            data["access_token"] = js["access_token"]
+            data["refresh_token"] = js.get("refresh_token", data.get("refresh_token"))
+            ck = {c.name: c.value for c in self.client.s.cookies}
+            ck["GITCODE_ACCESS_TOKEN"] = js["access_token"]
+            if js.get("refresh_token"):
+                ck["GITCODE_REFRESH_TOKEN"] = js["refresh_token"]
+            data["cookies"] = ck
+            data["updated_at"] = _now()
+            tmp = self.session_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.session_path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("session 落盘失败: %s", e)
+
+    def _boot_worker(self, raw: dict, gen: str) -> None:
+        try:
+            self._bootstrap(raw, gen)
+        except Exception as e:  # noqa: BLE001
+            log.exception("bootstrap 线程异常: %s", e)
+        finally:
+            self._boot_gen = None
+
+    # ---------------- 主循环 ----------------
+    @staticmethod
+    def _token_ttl(token: str | None) -> float:
+        """返回 access_token 剩余秒数；解析失败返回 -1。"""
+        import base64 as _b64
+
+        try:
+            payload = (token or "").split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            exp = json.loads(_b64.urlsafe_b64decode(payload)).get("exp", 0)
+            return exp - _now()
+        except Exception:  # noqa: BLE001
+            return -1
+
+    def _maybe_refresh(self) -> None:
+        """必须在 token 过期前刷新：刷新接口要求带有效的 Authorization。"""
+        ttl = self._token_ttl(self.client.access_token)
+        if ttl < 0 or ttl > 7200:
+            return
+        try:
+            js = self.client.refresh()
+            self._persist_session(js)
+            log.info("token 临近过期（剩 %.1fh），已提前刷新", ttl / 3600)
+        except Exception as e:  # noqa: BLE001
+            log.error("提前刷新失败，需要重新 login：%s", e)
+
+    def tick(self) -> dict:
+        self._maybe_refresh()
+        try:
+            raw = self.client.detail()
+        except AuthExpired as e:
+            try:
+                js = self.client.refresh()
+                self._persist_session(js)
+                raw = self.client.detail()
+            except Exception as e2:  # noqa: BLE001
+                log.warning("刷新失败: %s", e2)
+                if _now() - self._last_auth_warn > 300:
+                    self._last_auth_warn = _now()
+                    log.error("登录态失效，需要重新 login: %s", e)
+                    self._event(action="auth_expired", error=str(e)[:200])
+                return {"status": "auth_expired"}
+
+        st = self._status_of(raw)
+        gen = self._gen(raw)
+        self._current_gen = gen if st == 1 else None
+        label = STATUS_LABEL.get(st, str(st))
+        prev = self.state.get("last_status")
+
+        if prev != st:
+            log.info("状态 %s -> %s (gen=%s)", prev, label, gen)
+            self._event(action="status", from_=prev, to=label, gen=gen)
+            if st == 1:
+                self.state["epoch"] = int(self.state.get("epoch", 0)) + 1
+                self.state["opens"] = (self.state.get("opens", []) + [_now()])[-50:]
+            self.state["last_status"] = st
+            self._save_state()
+
+        # 没起来的：去拉起
+        if st in (-1, 2, 3) and self.auto_start:
+            if _now() < float(self.state.get("blocked_until", 0)):
+                return {"status": label, "action": "cooling"}
+            self._do_start(raw)
+            return {"status": label, "action": "start"}
+
+        # 已就绪：确保恢复脚本跑过（后台线程，不阻塞轮询）
+        if st == 1:
+            self._current_gen = gen
+            if self.state.get("booted_gen") != gen:
+                if _now() < float(self.state.get("boot_blocked_until", 0)):
+                    return {"status": label, "action": "boot_cooling"}
+                alive = self._boot_thread is not None and self._boot_thread.is_alive()
+                if not (alive and self._boot_gen == gen):
+                    self._boot_gen = gen
+                    self._boot_thread = threading.Thread(
+                        target=self._boot_worker, args=(raw, gen), daemon=True
+                    )
+                    self._boot_thread.start()
+                return {"status": label, "action": "bootstrap", "gen": gen}
+            return {"status": label, "action": "idle"}
+
+        return {"status": label, "action": "wait"}
+
+    def run(self, once: bool = False, max_loops: int | None = None) -> None:
+        loops = 0
+        while True:
+            loops += 1
+            try:
+                res = self.tick()
+                log.debug("tick -> %s", res)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.exception("tick 异常: %s", e)
+            # 服务端可能轮换 cookie，落盘保留
+            try:
+                dump_cookies(self.client.snapshot_cookies(), self.cookie_path)
+            except Exception:  # noqa: BLE001
+                pass
+            ready_for_sync = (
+                self.state.get("booted_gen") == self._current_gen
+                and self.state.get("last_status") == 1
+                and not (self._boot_thread and self._boot_thread.is_alive())
+                and _now() - self._restored_at > 900   # 恢复后 15 分钟内不回采，避免把刚恢复的状态又覆盖掉
+            )
+            if (self.sync_enabled and ready_for_sync
+                    and _now() - self._last_sync > self.sync_interval):
+                try:
+                    raw2 = self.client.detail()
+                    base2, _tok = self._discover_lab(raw2)
+                    if base2:
+                        self._sync_pull(base2)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("同步失败: %s", e)
+            if once or (max_loops and loops >= max_loops):
+                # --once 场景要等后台 bootstrap 完成，否则线程随进程一起没了
+                t = self._boot_thread
+                if t is not None and t.is_alive():
+                    t.join(timeout=self.boot_timeout + 120)
+                return
+            time.sleep(self.poll)
+
+
+def load_config(path: str | Path) -> tuple[dict, Path]:
+    p = Path(path).resolve()
+    cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    return cfg, p.parent
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="labctl-supervise")
+    ap.add_argument("-c", "--config", default="config.yaml")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--loops", type=int, default=None)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    cfg, root = load_config(args.config)
+    sup = Supervisor(cfg, root)
+    sup.run(once=args.once, max_loops=args.loops)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

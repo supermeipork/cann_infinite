@@ -1,0 +1,25 @@
+# 放在 .github/workflows/relaunch.yml：没有常开机器时的兜底拉起。
+# 需要仓库 Secrets：GITCODE_COOKIES（state/cookies.json 的内容）
+name: gitcode-notebook-relaunch
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # 最密 5 分钟；GitHub 可能延迟 1-10 分钟
+  workflow_dispatch:
+jobs:
+  relaunch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests pyyaml websocket-client
+      - name: restore state
+        run: |
+          mkdir -p state
+          printf '%s' '${{ secrets.GITCODE_COOKIES }}' > state/cookies.json
+          [ -f state/start_payload.json ] || echo '{}' > state/start_payload.json
+      - run: python -m labctl.cli supervise --once -v
+      - name: persist state
+        run: cat state/state.json 2>/dev/null || true

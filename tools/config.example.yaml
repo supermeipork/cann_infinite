@@ -1,0 +1,29 @@
+api:
+  base: https://gitcode.com          # 内部接口就挂在 AI 站上
+  origin: https://gitcode.com
+  timeout: 30
+
+auth:
+  cookies: state/cookies.json           # capture 生成，含 .gitcode.com 的登录 Cookie
+
+notebook:
+  lab_url: https://gitcode.com/user/meipork/notebook/lab
+  poll_interval: 15                     # 状态轮询秒数；越小越无缝，越大越省请求
+  start_timeout: 600                    # 等服务端变 open 的最长时间
+  cooldown: 60                          # 启动失败退避基数，指数增长，封顶 30min
+  auto_start: true
+  start_request: state/start_request.json   # 优先回放这份原始请求
+  payload: state/start_payload.json         # 回放失败时用这份 body
+
+bootstrap:
+  mode: jupyter                         # jupyter | off
+  # {gen} 会被替换成本代实例标识；命令在终端里跑，输出进 /workspace/logs
+  # 想在重启后自动重建 ssh 隧道，就在前面加 REMOTE_ACCESS=bore CANN_VERSION=9.1.0（或 pinggy/vps/code-server）
+  command: "BOOT_GEN='{gen}' REMOTE_ACCESS=bore CANN_VERSION=9.1.0 SSH_PUBKEY='ssh-ed25519 AAAA... me@local' GIT_REMOTE='https://oauth2:<TOKEN>@gitcode.com/meipork/labstate.git' RCLONE_REMOTE='oss:mybucket/labstate' JOB_CMD='bash run_job.sh' bash /workspace/restore/bootstrap.sh"
+  marker: .boot_id                      # 判重文件，相对 Jupyter 根目录
+  timeout: 900
+  lab_base_url: null                    # 自动发现失败时手填，例如 https://xxx.ai.gitcode.com/user/123/
+  token: null
+
+state:
+  dir: state

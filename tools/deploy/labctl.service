@@ -1,0 +1,16 @@
+[Unit]
+Description=GitCode Notebook 续命守护 (labctl)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gitcode-lab-keepalive
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m labctl.cli -c config.yaml supervise
+Restart=always
+RestartSec=10
+# 日志：journalctl --user -u labctl -f
+
+[Install]
+WantedBy=default.target

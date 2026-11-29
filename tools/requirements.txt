@@ -1,0 +1,4 @@
+requests>=2.31
+PyYAML>=6.0
+websocket-client>=1.7
+playwright>=1.40        # 仅 capture 需要

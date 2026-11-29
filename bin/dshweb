@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# dsh web 一键：起隧道 → 起服务 → 打印可访问 URL
+#
+#   dshweb start    启动（隧道 + dsh web），输出 https://.../?token=...
+#   dshweb stop     停掉两个进程
+#   dshweb status   看状态
+#   dshweb url      只打印当前 URL（从 ~/dshweb.url 读）
+#
+# 隧道优先 cloudflared（支持 WebSocket），限流时退回 pinggy（ssh -R）。
+set -uo pipefail
+
+PORT="${DSHWEB_PORT:-3080}"
+STATE="$HOME/.dshweb"
+mkdir -p "$STATE"
+LOG_TUNNEL="$STATE/tunnel.log"
+LOG_WEB="$STATE/web.log"
+URL_FILE="$HOME/dshweb.url"
+
+log() { printf '\033[36m[dshweb]\033[0m %s\n' "$*"; }
+
+need_cloudflared() {
+  local cf="$STATE/cloudflared"
+  [ -x "$cf" ] && { echo "$cf"; return; }
+  local arch; arch="$(uname -m)"
+  local a="amd64"; [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] && a="arm64"
+  curl -fsSL --max-time 120 -o "$cf" \
+    "https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$a" \
+  && chmod +x "$cf" && echo "$cf"
+}
+
+start_tunnel() {
+  : > "$LOG_TUNNEL"
+  local cf; cf="$(need_cloudflared || true)"
+  if [ -n "${cf:-}" ] && [ -x "$cf" ]; then
+    log "启动 cloudflared 隧道"
+    setsid nohup "$cf" tunnel --url "http://127.0.0.1:$PORT" --no-autoupdate --protocol http2 \
+      > "$LOG_TUNNEL" 2>&1 < /dev/null &
+    for _ in $(seq 1 30); do
+      local u; u=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_TUNNEL" | head -1)
+      [ -n "$u" ] && { echo "$u"; return 0; }
+      sleep 1
+    done
+    log "cloudflared 没拿到地址（可能被限流），退回 pinggy"
+  fi
+  command -v ssh >/dev/null || { log "没有 ssh 客户端，装不了 pinggy 隧道"; return 1; }
+  log "启动 pinggy 隧道"
+  setsid nohup ssh -p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ServerAliveInterval=30 -R0:localhost:"$PORT" a.pinggy.io > "$LOG_TUNNEL" 2>&1 < /dev/null &
+  for _ in $(seq 1 30); do
+    local u; u=$(grep -oE 'https://[a-z0-9-]+\.(a\.pinggy\.link|pinggy-free\.link|pinggy\.net)' "$LOG_TUNNEL" | head -1)
+    [ -n "$u" ] && { echo "$u"; return 0; }
+    sleep 1
+  done
+  return 1
+}
+
+cmd_start() {
+  pkill -f "[d]sh --profile web" 2>/dev/null
+  pkill -x cloudflared 2>/dev/null
+  pkill -f "[a].pinggy.io" 2>/dev/null
+  sleep 2
+
+  local url host token
+  url="$(start_tunnel)" || { log "隧道启动失败，看 $LOG_TUNNEL"; return 1; }
+  host="${url#https://}"; host="${host%%/*}"
+  log "公网入口 $url"
+
+  : > "$LOG_WEB"
+  setsid nohup dsh --profile web --no-open --port "$PORT" \
+    --public-url "$url/" --trusted-host "$host" > "$LOG_WEB" 2>&1 < /dev/null &
+
+  for _ in $(seq 1 30); do
+    token=$(grep -oE 'token=[A-Za-z0-9_-]+' "$LOG_WEB" | head -1 | cut -d= -f2)
+    [ -n "${token:-}" ] && break
+    sleep 1
+  done
+  if [ -z "${token:-}" ]; then
+    log "dsh web 没起来，看 $LOG_WEB"
+    tail -5 "$LOG_WEB"
+    return 1
+  fi
+  echo "${url}/?token=${token}" | tee "$URL_FILE"
+  log "已写入 $URL_FILE"
+}
+
+cmd_stop() {
+  pkill -f "[d]sh --profile web" 2>/dev/null
+  pkill -x cloudflared 2>/dev/null
+  pkill -f "[a].pinggy.io" 2>/dev/null
+  log "已停止"
+}
+
+cmd_status() {
+  pgrep -af "[d]sh --profile web" | head -2
+  pgrep -af "[c]loudflared|[a]\.pinggy\.io" | head -2
+  [ -f "$URL_FILE" ] && log "当前 URL: $(cat "$URL_FILE")"
+}
+
+case "${1:-start}" in
+  start)  cmd_start ;;
+  stop)   cmd_stop ;;
+  status) cmd_status ;;
+  url)    cat "$URL_FILE" 2>/dev/null || echo "还没有 URL，先 dshweb start" ;;
+  *) echo "用法: dshweb {start|stop|status|url}"; exit 2 ;;
+esac
