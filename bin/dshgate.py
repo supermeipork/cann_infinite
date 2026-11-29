@@ -1,126 +1,127 @@
 #!/usr/bin/env python3
-"""dsh 网关：固定入口，自动注入当前 token。
+"""dsh 固定入口网关。
 
-问题：dsh web 每次启动都会随机生成 token，浏览器标签页一旦 token 失效就 401 → 一直重连。
-做法：本网关监听 3090，把请求原样转给 127.0.0.1:3081，并自动补上 `?token=<当前>`。
-      对外只暴露 /proxy/3090/（Jupyter 自带反代，带登录态），所以入口固定、无需 token。
+问题：dsh web 每次启动随机生成 token，浏览器标签页的 token 一失效就 401 → 无限重连。
+做法：网关自己先拿 token 登录 dsh（换到 cookie），之后所有浏览器请求都用这个 cookie 转发。
+      对外只暴露 /proxy/3090/（Jupyter 自带反代，带平台登录态），所以入口固定、无 token。
 
-用法：
-    python3 dshgate.py --listen 3090 --upstream 3081 --token-file ~/.dshweb/token
+启动：python3 dshgate.py --listen 3090 --upstream 3081
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import threading
+import time
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit, urlunsplit
 
-import tornado.httpclient as httpclient
+import requests
 import tornado.ioloop
 import tornado.web
 import tornado.websocket
 
 TOKEN_FILE = Path.home() / ".dshweb" / "token"
+UPSTREAM = 3081
+_COOKIE: str | None = None
+_COOKIE_TS = 0.0
+_LOCK = threading.Lock()
 
 
-def current_token() -> str:
+def _token() -> str:
     try:
         return TOKEN_FILE.read_text(encoding="utf-8").strip()
     except Exception:  # noqa: BLE001
         return ""
 
 
-def with_token(uri: str, token: str) -> str:
-    if not token:
-        return uri
-    parts = urlsplit(uri)
-    query = parts.query
-    if "token=" in query:
-        return uri
-    query = f"{query}&token={token}" if query else f"token={token}"
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
-
-
-class ProxyHandler(tornado.web.RequestHandler):
-    async def _proxy(self, method: str):
-        token = current_token()
-        target = f"http://127.0.0.1:{self.application.settings['upstream']}{with_token(self.request.uri, token)}"
-        headers = {
-            k: v
-            for k, v in self.request.headers.items()
-            if k.lower() in ("cookie", "accept", "user-agent", "content-type", "accept-language", "origin")
-        }
-        client = httpclient.AsyncHTTPClient()
-        body = self.request.body or None
+def _login(force: bool = False) -> str:
+    """用 token 换 cookie；缓存 10 分钟或出错时刷新。"""
+    global _COOKIE, _COOKIE_TS
+    with _LOCK:
+        if _COOKIE and not force and time.time() - _COOKIE_TS < 600:
+            return _COOKIE
+        tok = _token()
         try:
-            resp = await client.fetch(target, method=method, headers=headers, body=body,
-                                      follow_redirects=False, raise_error=False, request_timeout=120)
-            # dsh 会先 303 + Set-Cookie 再给页面；网关自己把这一跳走完，
-            # 否则 Location 在 /proxy/ 前缀下会解析成同一个地址，浏览器无限循环。
-            if resp.code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("Location") or "/"
-                cookies = [c.split(";")[0] for c in (resp.headers.get_all("Set-Cookie") or [])]
-                if cookies:
-                    jar = "; ".join(cookies)
-                    headers["cookie"] = (headers.get("cookie", "") + "; " + jar).strip("; ")
-                from urllib.parse import urljoin
-                target2 = urljoin(target, loc)
-                resp2 = await client.fetch(target2, method="GET", headers=headers,
-                                           follow_redirects=False, raise_error=False, request_timeout=120)
-                resp = resp2
+            r = requests.get(f"http://127.0.0.1:{UPSTREAM}/?token={tok}", allow_redirects=False, timeout=5)
+            sc = r.headers.get("Set-Cookie", "")
+            if sc:
+                _COOKIE = sc.split(";")[0]
+                _COOKIE_TS = time.time()
+        except Exception:  # noqa: BLE001
+            pass
+        return _COOKIE or ""
+
+
+class Both(tornado.websocket.WebSocketHandler):
+    async def _go(self, method: str):
+        cookie = _login()
+        url = f"http://127.0.0.1:{UPSTREAM}{self.request.uri}"
+        headers = {"Cookie": cookie} if cookie else {}
+        for h in ("accept", "content-type", "user-agent", "accept-language", "origin", "referer"):
+            v = self.request.headers.get(h)
+            if v:
+                headers[h] = v
+        loop = asyncio.get_running_loop()
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda: requests.request(method, url, headers=headers,
+                                         data=self.request.body or None,
+                                         allow_redirects=False, timeout=120),
+            )
         except Exception as e:  # noqa: BLE001
             self.set_status(502)
-            self.finish(f"gateway error: {e}")
+            self.finish(f"gateway: {e}")
             return
-        self.set_status(resp.code)
+        if resp.status_code == 401:
+            _login(force=True)
+        self.set_status(resp.status_code)
         for k, v in resp.headers.items():
-            if k.lower() in ("content-type", "cache-control", "content-encoding", "content-length", "set-cookie"):
+            if k.lower() in ("content-type", "cache-control", "set-cookie"):   # gzip 已被 requests 解压，别再转发编码头
                 self.set_header(k, v)
-        loc = resp.headers.get("Location")
-        if loc:
-            self.set_header("Location", loc)
-        self.finish(resp.body)
+        self.finish(resp.content)
 
     async def get(self):
-        await self._proxy("GET")
+        await self._go("GET")
 
     async def post(self):
-        await self._proxy("POST")
+        await self._go("POST")
 
     async def put(self):
-        await self._proxy("PUT")
+        await self._go("PUT")
 
     async def delete(self):
-        await self._proxy("DELETE")
+        await self._go("DELETE")
 
 
-class WSHandler(tornado.websocket.WebSocketHandler):
     def check_origin(self, origin):
         return True
 
     async def open(self):
-        token = current_token()
+        cookie = _login()
+        url = f"ws://127.0.0.1:{UPSTREAM}{self.request.uri}"
+        headers = {"Cookie": cookie} if cookie else {}
         proto = self.request.headers.get("Sec-WebSocket-Protocol")
-        url = f"ws://127.0.0.1:{self.application.settings['upstream']}{with_token(self.request.uri, token)}"
-        headers = {}
         if proto:
             headers["Sec-WebSocket-Protocol"] = proto
         try:
-            self.up = await tornado.websocket.websocket_connect(url, headers=headers, max_message_size=64 * 1024 * 1024)
+            self.up = await tornado.websocket.websocket_connect(url, headers=headers,
+                                                                max_message_size=64 * 1024 * 1024)
         except Exception as e:  # noqa: BLE001
-            print(f"[gateway] upstream ws failed: {e}", flush=True)
-            self.close(1011, "upstream unavailable")
+            print(f"[gateway] ws upstream failed: {e}", flush=True)
+            self.close(1011, "upstream")
             return
         asyncio.create_task(self._pump())
 
     async def _pump(self):
         try:
             while True:
-                msg = await self.up.read_message()
-                if msg is None:
+                m = await self.up.read_message()
+                if m is None:
                     break
-                self.write_message(msg, binary=isinstance(msg, bytes))
+                self.write_message(m, binary=isinstance(m, bytes))
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -142,26 +143,19 @@ class WSHandler(tornado.websocket.WebSocketHandler):
             pass
 
 
-def make_app(upstream: int):
-    return tornado.web.Application(
-        [(r"/ws", WSHandler), (r"/.*", ProxyHandler)],
-        upstream=upstream,
-        websocket_ping_interval=20,
-        websocket_ping_timeout=30,
-    )
 
 
 def main():
-    global TOKEN_FILE
+    global UPSTREAM
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", type=int, default=3090)
     ap.add_argument("--upstream", type=int, default=3081)
-    ap.add_argument("--token-file", default=str(TOKEN_FILE))
     args = ap.parse_args()
-    TOKEN_FILE = Path(os.path.expanduser(args.token_file))
-    app = make_app(args.upstream)
+    UPSTREAM = args.upstream
+    app = tornado.web.Application([(r"/.*", Both)],
+                                  websocket_ping_interval=20, websocket_ping_timeout=30)
     app.listen(args.listen, address="127.0.0.1")
-    print(f"[gateway] 127.0.0.1:{args.listen} -> 127.0.0.1:{args.upstream} (token={TOKEN_FILE})", flush=True)
+    print(f"[gateway] 127.0.0.1:{args.listen} -> 127.0.0.1:{UPSTREAM}", flush=True)
     tornado.ioloop.IOLoop.current().start()
 
 
