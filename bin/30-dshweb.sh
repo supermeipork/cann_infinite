@@ -11,7 +11,7 @@ if [ ! -x "$D/bin/dshstack.sh" ]; then
 fi
 BINJS=/usr/local/node-v24.19.0/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
 if [ -f "$BINJS" ] && { [ ! -x /usr/local/bin/dsh ] || ! /usr/local/bin/dsh --version >/dev/null 2>&1; }; then
-  printf '#!/bin/sh\nexec /usr/local/node-v24.19.0/bin/node %s "$@"\n' "$BINJS" | sudo -n tee /usr/local/bin/dsh >/dev/null
+  { echo '#!/bin/sh'; echo "exec /usr/local/node-v24.19.0/bin/node $BINJS \"\$@\""; } | sudo -n tee /usr/local/bin/dsh >/dev/null
   sudo -n chmod 755 /usr/local/bin/dsh
 fi
 [ -x "$D/bin/dshstack.sh" ] && bash "$D/bin/dshstack.sh" start >/dev/null 2>&1
