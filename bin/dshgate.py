@@ -81,9 +81,10 @@ class Both(tornado.websocket.WebSocketHandler):
         hop = {"host", "connection", "content-length", "transfer-encoding",
                "accept-encoding", "upgrade", "keep-alive", "proxy-connection"}
         headers = {k: v for k, v in self.request.headers.items() if k.lower() not in hop}
-        for h in ("origin", "referer"):
-            if h in headers:
-                headers[h] = f"http://127.0.0.1:{UPSTREAM}"
+        # header 名大小写不敏感：浏览器发的是 Origin/Referer
+        for k in list(headers):
+            if k.lower() in ("origin", "referer"):
+                headers[k] = f"http://127.0.0.1:{UPSTREAM}"
         if cookie:
             headers["Cookie"] = cookie
         loop = asyncio.get_running_loop()
@@ -147,6 +148,8 @@ class Both(tornado.websocket.WebSocketHandler):
             headers["Cookie"] = cookie
         origin = self.request.headers.get("Origin")
         if origin:
+            for k in [k for k in headers if k.lower() == "origin"]:
+                headers.pop(k, None)
             headers["Origin"] = f"http://127.0.0.1:{UPSTREAM}"
         proto = self.request.headers.get("Sec-WebSocket-Protocol")
         if proto:
