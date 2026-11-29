@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# 开机自动拉起 dsh web（含隧道）。仓库不在就先 clone。
+# 开机钩子：确保仓库在、dsh 可用，然后拉起 dsh web + 网关 + 看门狗
 set -uo pipefail
-REPO="$HOME/cann_infinite"
-if [ ! -x "$REPO/bin/dshweb" ]; then
-  timeout 120 git clone -q --depth 1 https://github.com/supermeipork/cann_infinite.git "$REPO" || {
-    echo "!! clone cann_infinite 失败"; exit 0; }
+export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
+D="$HOME/cann_infinite"
+if [ ! -x "$D/bin/dshstack.sh" ]; then
+  rm -rf "$D"; mkdir -p "$D"
+  curl -fsSL --max-time 60 "https://ghfast.top/https://github.com/supermeipork/cann_infinite/archive/refs/heads/main.tar.gz" \
+    | tar xz -C "$D" --strip-components=1 2>/dev/null \
+  || timeout 120 git clone -q --depth 1 https://github.com/supermeipork/cann_infinite.git "$D"
 fi
-bash "$REPO/bin/dshweb" start || echo "!! dshweb start 失败"
+BINJS=/usr/local/node-v24.19.0/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+if [ -f "$BINJS" ] && { [ ! -x /usr/local/bin/dsh ] || ! /usr/local/bin/dsh --version >/dev/null 2>&1; }; then
+  printf '#!/bin/sh\nexec /usr/local/node-v24.19.0/bin/node %s "$@"\n' "$BINJS" | sudo -n tee /usr/local/bin/dsh >/dev/null
+  sudo -n chmod 755 /usr/local/bin/dsh
+fi
+[ -x "$D/bin/dshstack.sh" ] && bash "$D/bin/dshstack.sh" start >/dev/null 2>&1
