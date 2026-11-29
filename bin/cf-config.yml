@@ -1,0 +1,6 @@
+tunnel: d20a87aa-4dc6-4b00-bb90-66ad0369425a
+credentials-file: /opt/atomgit/.cloudflared/d20a87aa-4dc6-4b00-bb90-66ad0369425a.json
+ingress:
+  - hostname: dsh.zhongmengdong.tech
+    service: http://127.0.0.1:3090
+  - service: http_status:404

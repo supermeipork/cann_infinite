@@ -1,80 +1,75 @@
 #!/usr/bin/env bash
-# dsh 全家桶看门狗：保证 dsh web(3081) 和网关(3090) 一直活着。
+# dsh 全家桶看门狗：dsh web(3081) + 根路径重定向器(3091) + Cloudflare 隧道
 #   bash dshstack.sh start|stop|status
-# 设计：每 10 秒体检一次，缺谁补谁；token 变化自动写回 ~/.dshweb/token，网关每次请求现读。
+# 目标：实例重启后无需任何人工操作，https://<HOST>/ 直接可用。
 set -uo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
 
 PORT="${DSHWEB_PORT:-3081}"
-GATE_PORT="${DSHGATE_PORT:-3091}"
-NID="${DSHWEB_NID:-a2806ac0991d466f81a2875795850efa}"
+GATE_PORT="${DSHGATE_PORT:-3090}"
 HOST="${DSHWEB_HOST:-dsh.zhongmengdong.tech}"
 STATE="$HOME/.dshweb"
 mkdir -p "$STATE"
 TOKEN_FILE="$STATE/token"
 WEB_LOG="$STATE/web.log"
-GATE_LOG="$STATE/gate.log"
+REDIR_LOG="$STATE/redir.log"
+CF_LOG="$STATE/cf.log"
 LOOP_LOG="$STATE/stack.log"
 URL_FILE="$HOME/dshweb.url"
+CF_HOME="$HOME/.cloudflared"
+CF_BIN="$HOME/tunnel/cloudflared"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOOP_LOG"; }
-
 alive_port() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 start_web() {
-  local url="https://$HOST/"
+  if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
+  : > "$WEB_LOG"
   setsid nohup dsh --profile web --no-open --port "$PORT" \
-    --public-url "$url" --trusted-host "$HOST" --trusted-host "127.0.0.1:$PORT" \
+    --public-url "https://$HOST/" \
+    --trusted-host "$HOST" --trusted-host "127.0.0.1:$PORT" \
     > "$WEB_LOG" 2>&1 < /dev/null &
-  for _ in $(seq 1 40); do
+  for _ in $(seq 1 45); do
     if grep -q 'token=' "$WEB_LOG" 2>/dev/null; then
       grep -oE 'token=[A-Za-z0-9_-]+' "$WEB_LOG" | head -1 | cut -d= -f2 > "$TOKEN_FILE"
       echo "https://$HOST/" > "$URL_FILE"
-      log "dsh web up, token $(cut -c1-8 "$TOKEN_FILE")..., 固定入口写 $URL_FILE"
+      log "dsh web up (token $(cut -c1-8 "$TOKEN_FILE")…)"
       return 0
     fi
     sleep 1
   done
-  log "dsh web 启动失败"
-  return 1
+  log "dsh web 启动失败"; tail -3 "$WEB_LOG" >> "$LOOP_LOG"; return 1
 }
 
 start_gate() {
   local py=/opt/venv/bin/python
-  [ -x "$py" ] || py=/usr/local/python3.11/bin/python3
-  setsid nohup "$py" "$HOME/cann_infinite/bin/dshredirect.py" --listen "$GATE_PORT" --upstream "$PORT" \
-    --prefix "https://$HOST/online-action/$NID/proxy/" > "$GATE_LOG" 2>&1 < /dev/null &
-  sleep 2
+  [ -x "$py" ] || py=$(command -v python3)
+  setsid env DSH_TRUSTED_HOST="$HOST" nohup "$py" "$HOME/cann_infinite/bin/dshgate.py" \
+    --listen "$GATE_PORT" --upstream "$PORT" > "$GATE_LOG" 2>&1 < /dev/null &
+  sleep 3
   alive_port "$GATE_PORT" && log "gateway up :$GATE_PORT" || log "gateway 启动失败"
 }
 
 ensure_tunnel() {
-  local cf=/opt/atomgit/tunnel/cloudflared
-  [ -x "$cf" ] || {
-    mkdir -p /opt/atomgit/tunnel
-    curl -fsSL --max-time 200 -o "$cf" \
+  if [ ! -x "$CF_BIN" ]; then
+    mkdir -p "$(dirname "$CF_BIN")"
+    curl -fsSL --max-time 200 -o "$CF_BIN" \
       https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
-      && chmod +x "$cf" || { log "cloudflared 下载失败"; return 1; }
-  }
-  [ -f "$HOME/.cloudflared/cert.pem" ] || { log "缺少 Cloudflare 凭据（.cloudflared）"; return 1; }
-  pgrep -f "tunnel --url" >/dev/null 2>&1 && return 0
-  setsid nohup "$cf" tunnel --url "http://127.0.0.1:$PORT" run dsh1 \
-    > "$STATE/cf.log" 2>&1 < /dev/null &
-  sleep 3
-  log "cloudflared 隧道已启动"
+      && chmod +x "$CF_BIN" || { log "cloudflared 下载失败"; return 1; }
+  fi
+  [ -f "$CF_HOME/cert.pem" ] || { log "缺少 Cloudflare 凭据"; return 1; }
+  [ -f "$CF_HOME/cf-config.yml" ] || { log "缺少 ingress 配置"; return 1; }
+  setsid nohup "$CF_BIN" tunnel --config "$CF_HOME/cf-config.yml" run \
+    > "$CF_LOG" 2>&1 < /dev/null &
+  sleep 6
+  grep -qi "Registered tunnel connection" "$CF_LOG" && log "tunnel up" || log "tunnel 尚未注册"
 }
 
 watch() {
   while true; do
-    if ! alive_port "$PORT"; then
-      log "dsh web 不在，拉起"
-      start_web || true
-    fi
-    ensure_tunnel || true
-    if ! alive_port "$GATE_PORT"; then
-      log "gateway 不在，拉起"
-      start_gate || true
-    fi
+    alive_port "$PORT"       || { log "dsh web 不在，拉起";        start_web || true; }
+    alive_port "$GATE_PORT" || { log "gateway 不在，拉起";        start_gate || true; }
+    pgrep -f "tunnel --config" >/dev/null 2>&1 || { log "tunnel 不在，拉起"; ensure_tunnel || true; }
     sleep 10
   done
 }
@@ -90,14 +85,14 @@ case "${1:-start}" in
     ;;
   _loop) watch ;;
   stop)
-    [ -f "$STATE/stack.pid" ] && kill "$(cat "$STATE/stack.pid")" 2>/dev/null; rm -f "$STATE/stack.pid"
-    P2="dsh""gate"; pkill -f "$P2" 2>/dev/null; P2b="dsh""redirect"; pkill -f "$P2b" 2>/dev/null
-    P3="profile ""web"; pkill -f "$P3" 2>/dev/null
+    [ -f "$STATE/stack.pid" ] && kill "$(cat "$STATE/stack.pid")" 2>/dev/null
+    rm -f "$STATE/stack.pid"
     echo stopped
     ;;
   status)
     alive_port "$PORT" && echo "dsh web :$PORT UP" || echo "dsh web :$PORT DOWN"
     alive_port "$GATE_PORT" && echo "gateway :$GATE_PORT UP" || echo "gateway :$GATE_PORT DOWN"
+    pgrep -f "tunnel --config" >/dev/null && echo "tunnel UP" || echo "tunnel DOWN"
     [ -f "$URL_FILE" ] && echo "URL: $(cat "$URL_FILE")"
     ;;
   *) echo "用法: dshstack {start|stop|status}"; exit 2 ;;

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import requests
+import tornado.httpclient
 import tornado.ioloop
 import tornado.web
 import tornado.websocket
@@ -30,6 +31,7 @@ PREFIX = os.environ.get("DSH_GATE_PREFIX", "/d")
 UPSTREAM = 3081
 _COOKIE: str | None = None
 _COOKIE_TS = 0.0
+_COOKIE_MTIME = 0.0
 _LOCK = threading.Lock()
 
 
@@ -40,11 +42,19 @@ def _token() -> str:
         return ""
 
 
+def _token_mtime() -> float:
+    try:
+        return TOKEN_FILE.stat().st_mtime
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _login(force: bool = False) -> str:
-    """用 token 换 cookie；缓存 10 分钟或出错时刷新。"""
-    global _COOKIE, _COOKIE_TS
+    """用 token 换 cookie；只在 token 文件变化或首次时登录，避免会话被反复重建。"""
+    global _COOKIE, _COOKIE_TS, _COOKIE_MTIME
     with _LOCK:
-        if _COOKIE and not force and time.time() - _COOKIE_TS < 600:
+        mtime = _token_mtime()
+        if _COOKIE and not force and mtime == _COOKIE_MTIME:
             return _COOKIE
         tok = _token()
         try:
@@ -54,6 +64,7 @@ def _login(force: bool = False) -> str:
             if sc:
                 _COOKIE = sc.split(";")[0]
                 _COOKIE_TS = time.time()
+                _COOKIE_MTIME = _token_mtime()
         except Exception:  # noqa: BLE001
             pass
         return _COOKIE or ""
@@ -85,8 +96,19 @@ class Both(tornado.websocket.WebSocketHandler):
             self.set_status(502)
             self.finish(f"gateway: {e}")
             return
-        if resp.status_code == 401:
-            _login(force=True)
+        if resp.status_code in (401, 403):
+            # 只重登一次；仍失败就原样返回，避免会话抖动
+            cookie = _login(force=True)
+            headers["Cookie"] = cookie
+            try:
+                resp = await loop.run_in_executor(
+                    None,
+                    lambda: requests.request(method, url, headers=headers,
+                                             data=self.request.body or None,
+                                             allow_redirects=False, timeout=120),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         self.set_status(resp.status_code)
         for k, v in resp.headers.items():
             if k.lower() in ("content-type", "cache-control", "set-cookie"):   # gzip 已被 requests 解压，别再转发编码头
@@ -128,8 +150,9 @@ class Both(tornado.websocket.WebSocketHandler):
         if proto:
             headers["Sec-WebSocket-Protocol"] = proto
         try:
-            self.up = await tornado.websocket.websocket_connect(url, headers=headers,
-                                                                max_message_size=64 * 1024 * 1024)
+            req = tornado.httpclient.HTTPRequest(url, headers=headers, connect_timeout=20,
+                                                 request_timeout=0)
+            self.up = await tornado.websocket.websocket_connect(req, max_message_size=64 * 1024 * 1024)
         except Exception as e:  # noqa: BLE001
             print(f"[gateway] ws upstream failed: {e}", flush=True)
             self.close(1011, "upstream")
