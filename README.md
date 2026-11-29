@@ -131,3 +131,38 @@ docs/DEEP_REVIEW.md     故障注入与深度评审记录（含实测数字）
 | `63 code patch(es) did not match` | dsh-purge 按源码文本打补丁，Build 版本不同 | prompt 仍生效；要全量需装它支持的 dsh 0.2.0 |
 | 上传报 413 | 反代/WAF 抖动或超 100MB | 重试 + 分片，`labctl` 已内置 |
 | `dsh web` 莫名消失 | 没用 `setsid`，跟着父 shell 被杀 | 用 `bin/dshweb start` |
+
+## 固定入口（无需 token，断线自动重连）
+
+```
+https://aihub-run.gitcode.com/online-action/<notebook_id>/proxy/3090/
+```
+
+链路：
+
+```
+浏览器 → Jupyter 自带反代 /proxy/3090/ → dshgate(Python, :3090) → dsh web(:3081)
+```
+
+- dsh web 每次启动的 token 只在网关内部使用，**入口地址里没有 token**
+- 网关缓存 dsh 的 cookie，token 变了会自动重新登录
+- WebSocket 走同一条路径（`/proxy/3090/` 直接升级），断线由前端自动重连
+
+## 全自动启动链路（实测）
+
+1. 平台拉起实例，`labctl` 守护进程检测到 `open`
+2. 并行：CANN 9.1.0 安装（~150s） + dsh 还原（本地分片，~60s）
+3. 装 `jupyter-server-proxy` 并写配置（首次会重启一次 Jupyter，数据盘保留）
+4. 守护进程每 60s 自愈：确保仓库在、`dsh` wrapper 正确、拉起 `dshstack`（web + 网关 + 看门狗）
+5. 固定入口生效
+
+实测两次完整重启：**125 秒 / 267 秒**后入口返回 `200`，全程无需人工操作。
+
+## 关键实现文件
+
+| 文件 | 作用 |
+|---|---|
+| `bin/dshgate.py` | 固定入口网关：token→cookie，HTTP + WebSocket 转发 |
+| `bin/dshstack.sh` | 看门狗：dsh web(3081) + 网关(3090)，10 秒体检 |
+| `bin/30-dshweb.sh` | 开机钩子：仓库、wrapper、拉起 stack |
+| `assets/dsh-parts/` | Node 24 + dsh 依赖分片（10×~19MB），npm 兜底 |
