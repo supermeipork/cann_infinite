@@ -46,11 +46,14 @@ start_tunnel() {
   log "启动 pinggy 隧道"
   setsid nohup ssh -p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o ServerAliveInterval=30 -R0:localhost:"$PORT" a.pinggy.io > "$LOG_TUNNEL" 2>&1 < /dev/null &
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 60); do
     local u; u=$(grep -oE 'https://[a-z0-9-]+\.(a\.pinggy\.link|pinggy-free\.link|pinggy\.net)' "$LOG_TUNNEL" | head -1)
     [ -n "$u" ] && { echo "$u"; return 0; }
     sleep 1
   done
+  # 最后再兜一次：慢握手可能刚好在超时之后打印
+  local last; last=$(grep -oE 'https://[a-z0-9-]+\.(a\.pinggy\.link|pinggy-free\.link|pinggy\.net)' "$LOG_TUNNEL" | head -1)
+  [ -n "$last" ] && { echo "$last"; return 0; }
   return 1
 }
 
