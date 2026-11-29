@@ -16,7 +16,7 @@ LOG_TUNNEL="$STATE/tunnel.log"
 LOG_WEB="$STATE/web.log"
 URL_FILE="$HOME/dshweb.url"
 
-log() { printf '\033[36m[dshweb]\033[0m %s\n' "$*"; }
+log() { printf '\033[36m[dshweb]\033[0m %s\n' "$*" >&2; }
 
 need_cloudflared() {
   local cf="$STATE/cloudflared"
