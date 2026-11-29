@@ -93,6 +93,14 @@ watch() {
   while true; do
     alive_port "$PORT"       || { log "dsh web 不在，拉起";        start_web || true; }
     alive_port "$GATE_PORT" || { log "gateway 不在，拉起";        start_gate || true; }
+    # dsh 起来了但环境里没有 key（快照恢复晚于启动）→ 重启一次把 key 带上
+    if alive_port "$PORT" && [ -s "$STATE/api-key" ]; then
+      wp=$(ps -eo pid,cmd | awk '$2 ~ /node$/ && /bin.js --profile web/ {print $1}' | head -1)
+      if [ -n "$wp" ] && ! tr '\0' '\n' < "/proc/$wp/environ" 2>/dev/null | grep -q DEEPSEEK_API_KEY; then
+        log "dsh 缺少 API key，重启以注入"
+        kill "$wp" 2>/dev/null; sleep 3; start_web || true
+      fi
+    fi
     pgrep -f "tunnel --config" >/dev/null 2>&1 || { log "tunnel 不在，拉起"; ensure_tunnel || true; }
     sleep 10
   done
