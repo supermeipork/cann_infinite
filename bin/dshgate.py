@@ -52,16 +52,23 @@ class ProxyHandler(tornado.web.RequestHandler):
             if k.lower() in ("cookie", "accept", "user-agent", "content-type", "accept-language", "origin")
         }
         client = httpclient.AsyncHTTPClient()
+        body = self.request.body or None
         try:
-            resp = await client.fetch(
-                target,
-                method=method,
-                headers=headers,
-                body=self.request.body or None,
-                follow_redirects=False,
-                raise_error=False,
-                request_timeout=120,
-            )
+            resp = await client.fetch(target, method=method, headers=headers, body=body,
+                                      follow_redirects=False, raise_error=False, request_timeout=120)
+            # dsh 会先 303 + Set-Cookie 再给页面；网关自己把这一跳走完，
+            # 否则 Location 在 /proxy/ 前缀下会解析成同一个地址，浏览器无限循环。
+            if resp.code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location") or "/"
+                cookies = [c.split(";")[0] for c in (resp.headers.get_all("Set-Cookie") or [])]
+                if cookies:
+                    jar = "; ".join(cookies)
+                    headers["cookie"] = (headers.get("cookie", "") + "; " + jar).strip("; ")
+                from urllib.parse import urljoin
+                target2 = urljoin(target, loc)
+                resp2 = await client.fetch(target2, method="GET", headers=headers,
+                                           follow_redirects=False, raise_error=False, request_timeout=120)
+                resp = resp2
         except Exception as e:  # noqa: BLE001
             self.set_status(502)
             self.finish(f"gateway error: {e}")
@@ -72,11 +79,7 @@ class ProxyHandler(tornado.web.RequestHandler):
                 self.set_header(k, v)
         loc = resp.headers.get("Location")
         if loc:
-            for pfx in (f"http://127.0.0.1:{self.application.settings['upstream']}",
-                        f"https://127.0.0.1:{self.application.settings['upstream']}"):
-                loc = loc.replace(pfx, "")
-            loc = loc.lstrip("/")
-            self.set_header("Location", "./" + loc if loc else "./")
+            self.set_header("Location", loc)
         self.finish(resp.body)
 
     async def get(self):
