@@ -99,7 +99,30 @@ cmd_status() {
   [ -f "$URL_FILE" ] && log "当前 URL: $(cat "$URL_FILE")"
 }
 
+cmd_proxy() {
+  # 走 Jupyter 自带反代：/proxy/<port>/，无第三方隧道
+  local nid="${DSHWEB_NID:-a2806ac0991d466f81a2875795850efa}"
+  local host="${DSHWEB_HOST:-aihub-run.gitcode.com}"
+  local url="https://$host/online-action/$nid/proxy/$PORT/"
+  pkill -f "[d]sh --profile web" 2>/dev/null
+  sleep 2
+  : > "$LOG_WEB"
+  setsid nohup dsh --profile web --no-open --port "$PORT" \
+    --public-url "$url" --trusted-host "$host" --trusted-host "127.0.0.1:$PORT" \
+    > "$LOG_WEB" 2>&1 < /dev/null &
+  local token=""
+  for _ in $(seq 1 40); do
+    token=$(grep -oE 'token=[A-Za-z0-9_-]+' "$LOG_WEB" | head -1 | cut -d= -f2)
+    [ -n "$token" ] && break
+    sleep 1
+  done
+  [ -z "$token" ] && { log "dsh web 没起来，看 $LOG_WEB"; tail -5 "$LOG_WEB"; return 1; }
+  echo "${url}?token=${token}" | tee "$URL_FILE"
+}
+
 case "${1:-start}" in
+  proxy)  cmd_proxy ;;
+  start-proxy) cmd_proxy ;;
   start)  cmd_start ;;
   stop)   cmd_stop ;;
   status) cmd_status ;;
