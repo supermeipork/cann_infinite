@@ -3,6 +3,7 @@
 #   bash dshstack.sh start|stop|status
 # 设计：每 10 秒体检一次，缺谁补谁；token 变化自动写回 ~/.dshweb/token，网关每次请求现读。
 set -uo pipefail
+export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
 
 PORT="${DSHWEB_PORT:-3081}"
 GATE_PORT="${DSHGATE_PORT:-3090}"
