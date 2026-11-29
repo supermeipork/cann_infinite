@@ -13,6 +13,7 @@ mkdir -p "$STATE"
 TOKEN_FILE="$STATE/token"
 WEB_LOG="$STATE/web.log"
 REDIR_LOG="$STATE/redir.log"
+GATE_LOG="$STATE/gate.log"
 CF_LOG="$STATE/cf.log"
 LOOP_LOG="$STATE/stack.log"
 URL_FILE="$HOME/dshweb.url"
@@ -20,23 +21,41 @@ CF_HOME="$HOME/.cloudflared"
 CF_BIN="$HOME/tunnel/cloudflared"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOOP_LOG"; }
-alive_port() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+alive_port() {
+  # curl 比 /dev/tcp 稳：只要能建立 HTTP 连接（哪怕 401）就算活着
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1/" 2>/dev/null && return 0
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
 
 start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
-  : > "$WEB_LOG"
-  setsid nohup dsh --profile web --no-open --port "$PORT" \
-    --public-url "https://$HOST/" \
-    --trusted-host "$HOST" --trusted-host "127.0.0.1:$PORT" \
-    > "$WEB_LOG" 2>&1 < /dev/null &
-  for _ in $(seq 1 45); do
-    if grep -q 'token=' "$WEB_LOG" 2>/dev/null; then
-      grep -oE 'token=[A-Za-z0-9_-]+' "$WEB_LOG" | head -1 | cut -d= -f2 > "$TOKEN_FILE"
+  # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
+  [ -f "$HOME/labstate/dsh-home.tgz" ] && tar -C "$HOME" -xzpf "$HOME/labstate/dsh-home.tgz" 2>/dev/null
+  local attempt t code
+  for attempt in 1 2 3; do
+    pkill -f "bin.js --profile web" 2>/dev/null || true
+    sleep 2
+    : > "$WEB_LOG"
+    setsid nohup dsh --profile web --no-open --port "$PORT" \
+      --public-url "https://$HOST/" \
+      --trusted-host "$HOST" --trusted-host "127.0.0.1:$PORT" \
+      > "$WEB_LOG" 2>&1 < /dev/null &
+    t=""
+    for _ in $(seq 1 45); do
+      t=$(grep -oE 'token=[A-Za-z0-9_-]+' "$WEB_LOG" 2>/dev/null | head -1 | cut -d= -f2)
+      [ -n "$t" ] && alive_port "$PORT" && break
+      sleep 1
+    done
+    [ -z "$t" ] && { log "第 $attempt 次：没拿到 token"; continue; }
+    # 关键：用这个 token 真打一次，401 说明端口被别的进程占着，杀掉重来
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/?token=$t")
+    if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "303" ]; then
+      echo "$t" > "$TOKEN_FILE"
       echo "https://$HOST/" > "$URL_FILE"
-      log "dsh web up (token $(cut -c1-8 "$TOKEN_FILE")…)"
+      log "dsh web up (token ${t:0:8}…, 校验 $code)"
       return 0
     fi
-    sleep 1
+    log "第 $attempt 次：token 校验失败 code=$code，清理重来"
   done
   log "dsh web 启动失败"; tail -3 "$WEB_LOG" >> "$LOOP_LOG"; return 1
 }
@@ -44,10 +63,15 @@ start_web() {
 start_gate() {
   local py=/opt/venv/bin/python
   [ -x "$py" ] || py=$(command -v python3)
+  pkill -f "bin/dshgate.py" 2>/dev/null || true
+  sleep 1
   setsid env DSH_TRUSTED_HOST="$HOST" nohup "$py" "$HOME/cann_infinite/bin/dshgate.py" \
     --listen "$GATE_PORT" --upstream "$PORT" > "$GATE_LOG" 2>&1 < /dev/null &
-  sleep 3
-  alive_port "$GATE_PORT" && log "gateway up :$GATE_PORT" || log "gateway 启动失败"
+  for _ in $(seq 1 15); do
+    alive_port "$GATE_PORT" && { log "gateway up :$GATE_PORT"; return 0; }
+    sleep 1
+  done
+  log "gateway 启动失败"; tail -3 "$GATE_LOG" >> "$LOOP_LOG"
 }
 
 ensure_tunnel() {
@@ -76,8 +100,13 @@ watch() {
 
 case "${1:-start}" in
   start)
-    if [ -f "$STATE/stack.pid" ] && kill -0 "$(cat "$STATE/stack.pid")" 2>/dev/null; then
-      echo "已在运行"; exit 0
+    if [ -f "$STATE/stack.pid" ]; then
+      local oldpid; oldpid=$(cat "$STATE/stack.pid")
+      # 必须是本脚本的进程，否则是上一代 Pod 留下的陈旧 pidfile
+      if kill -0 "$oldpid" 2>/dev/null && tr "\0" " " < "/proc/$oldpid/cmdline" 2>/dev/null | grep -q dshstack; then
+        echo "已在运行"; exit 0
+      fi
+      rm -f "$STATE/stack.pid"
     fi
     setsid nohup bash "$0" _loop > /dev/null 2>&1 < /dev/null &
     echo $! > "$STATE/stack.pid"
