@@ -41,9 +41,34 @@ install_dsh() {
     for b in node npm npx; do as_root ln -sf /usr/local/node-$V/bin/$b /usr/local/bin/$b; done
   }
   command -v dsh >/dev/null || {
-    as_root env PATH=/usr/local/bin:/usr/bin:/bin npm install -g "@deepseek-ai/dsh@$DSH_VER" "@deepseek-ai/dsh-web" >/dev/null 2>&1
-    as_root ln -sf /usr/local/node-$V/bin/dsh /usr/local/bin/dsh
+    as_root env PATH=/usr/local/bin:/usr/bin:/bin timeout 420 npm install -g "@deepseek-ai/dsh@$DSH_VER" "@deepseek-ai/dsh-web" >/dev/null 2>&1
   }
+  # npm 不稳时的兜底：从仓库里的 9 个分片还原（177MB，ghfast 镜像）
+  if [ ! -f "/usr/local/node-$V/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" ]; then
+    echo "npm 未成功，改用仓库分片还原 dsh"
+    local d=/tmp/dshparts; rm -rf "$d"; mkdir -p "$d"
+    local base="https://ghfast.top/https://raw.githubusercontent.com/supermeipork/cann_infinite/main/assets/dsh-parts"
+    local ok=1
+    for i in 00 01 02 03 04 05 06 07 08; do
+      curl -fsSL --max-time 90 "$base/opt-dsh.part-$i" -o "$d/part-$i" || { ok=0; break; }
+    done
+    if [ "$ok" = "1" ]; then
+      cat "$d"/part-* | tar -C / -xzpf - 2>/dev/null && echo "dsh 分片还原完成"
+    else
+      echo "!! 分片下载失败"
+    fi
+    rm -rf "$d"
+  fi
+
+  local binjs="/usr/local/node-$V/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+  if [ -f "$binjs" ] && { [ ! -x /usr/local/bin/dsh ] || ! /usr/local/bin/dsh --version >/dev/null 2>&1; }; then
+    {
+      echo '#!/bin/sh'
+      echo "exec /usr/local/node-$V/bin/node $binjs \"\$@\""
+    } | as_root tee /usr/local/bin/dsh >/dev/null
+    as_root chmod 755 /usr/local/bin/dsh
+    echo "dsh wrapper 已生成"
+  fi
   # dsh 的插件管理器要调 pnpm
   command -v pnpm >/dev/null || {
     as_root env PATH=/usr/local/bin:/usr/bin:/bin npm install -g pnpm >/dev/null 2>&1
@@ -62,7 +87,12 @@ if [ ! -f "$JUDGE_HOME/opp/version.info" ]; then   # 用文件判断，防止半
   as_root mkdir -p "$JUDGE_ROOT"
   # 关键：sudo 下 PATH 被重置，找不到 python3，安装器会直接失败。
   # 所以目录交给当前用户，安装器用普通用户身份跑。
-  as_root chown -R "$(id -u):$(id -g)" "$JUDGE_ROOT"
+  # 目录里可能有上一次 root 安装的残留（METADATA PermissionError），先整体清掉。
+  as_root chown -R "$(id -u):$(id -g)" "$JUDGE_ROOT" 2>/dev/null || true
+  if [ -d "$JUDGE_ROOT/cann-9.1.0" ] && [ ! -f "$JUDGE_ROOT/cann-9.1.0/opp/version.info" ]; then
+    echo "检测到半截安装，清理后重装"
+    as_root rm -rf "$JUDGE_ROOT/cann-9.1.0"
+  fi
   cd /tmp || exit 1
   [ -s cann91.run ] || curl -fsSL --retry 3 --max-time 300 -o cann91.run "$PKG_URL" || { echo "下载失败"; exit 1; }
   chmod +x cann91.run
@@ -147,9 +177,64 @@ fi
 
 if [ -n "${DSH_PID:-}" ]; then
   echo "等待 dsh 安装完成 ..."
-  wait "$DSH_PID" || echo "!! dsh 安装失败（不影响 CANN 环境）"
+  for _ in $(seq 1 96); do
+    [ -x /usr/local/bin/dsh ] && /usr/local/bin/dsh --version >/dev/null 2>&1 && break
+    sleep 5
+  done
+  /usr/local/bin/dsh --version >/dev/null 2>&1 && echo "dsh ready" || echo "!! dsh 安装失败（不影响 CANN 环境）"
   unset DSH_PID
 fi
+
+
+# 兜底：npm 有时不生成 bin 链接，这里强制写一个包装脚本
+if [ ! -x /usr/local/bin/dsh ] && [ -f /usr/local/node-v24.19.0/lib/node_modules/@deepseek-ai/dsh/lib/bin.js ]; then
+  printf '#!/bin/sh\nexec /usr/local/node-v24.19.0/bin/node /usr/local/node-v24.19.0/lib/node_modules/@deepseek-ai/dsh/lib/bin.js "$@"\n' \
+    | as_root tee /usr/local/bin/dsh >/dev/null
+  as_root chmod 755 /usr/local/bin/dsh
+  echo "dsh wrapper 已补建"
+fi
+
+# ---------- Jupyter 反代 + dsh 全家桶 ----------
+JID=a2806ac0991d466f81a2875795850efa
+proxy_loaded() {
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8888/online-action/$JID/proxy/3091/" 2>/dev/null)
+  # 404 = 扩展没加载；其它（500/502/503）说明 /proxy/ 路由已经在了
+  [ -n "$code" ] && [ "$code" != "404" ] && [ "$code" != "000" ]
+}
+
+ensure_proxy_ext() {
+  /opt/venv/bin/python -c "import jupyter_server_proxy" 2>/dev/null || \
+    sudo -n /opt/venv/bin/pip install -q jupyter-server-proxy || return 1
+  sudo -n mkdir -p /usr/local/etc/jupyter
+  local cfg=/usr/local/etc/jupyter/jupyter_server_config.py
+  grep -q jupyter_server_proxy "$cfg" 2>/dev/null || \
+    printf 'c.ServerApp.jpserver_extensions = {"jupyter_server_proxy": True}\n' | sudo -n tee "$cfg" >/dev/null
+}
+
+fetch_repo() {
+  local d="$HOME/cann_infinite"
+  [ -x "$d/bin/dshstack.sh" ] && return 0
+  rm -rf "$d"; mkdir -p "$d"
+  curl -fsSL --max-time 60 \
+    "https://ghfast.top/https://github.com/supermeipork/cann_infinite/archive/refs/heads/main.tar.gz" \
+    | tar xz -C "$d" --strip-components=1 2>/dev/null && [ -x "$d/bin/dshstack.sh" ] && return 0
+  timeout 120 git clone -q --depth 1 https://github.com/supermeipork/cann_infinite.git "$d" && return 0
+  return 1
+}
+
+start_stack() {
+  fetch_repo || { echo "!! 拉取 cann_infinite 失败"; return 1; }
+  bash "$HOME/cann_infinite/bin/dshstack.sh" start >/dev/null 2>&1
+}
+
+ensure_proxy_ext || echo "!! proxy 扩展安装失败"
+if ! proxy_loaded; then
+  echo "Jupyter 还没加载 /proxy/，重启一次 Jupyter"
+  ( sleep 3; sudo -n kill -TERM 1 ) >/dev/null 2>&1 &
+  exit 0
+fi
+start_stack && echo "dsh stack started" || echo "!! dsh stack 启动失败"
 
 # 固化"镜像基线"：此刻还没装用户包，之后的 pip 差异都相对它算
 mkdir -p /opt/atomgit/labstate

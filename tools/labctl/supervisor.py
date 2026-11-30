@@ -124,9 +124,12 @@ class Supervisor:
         self.sync_interval = float(sy.get("interval", 180))
         self.sync_dir = (root / sy.get("dir", "state/userdata"))
         self.sync_dir.mkdir(parents=True, exist_ok=True)
-        self.sync_use_artifact = bool(sy.get("use_artifact", False))   # 离线兜底才回传 177MB 分片
+        self.sync_use_artifact = bool(sy.get("use_artifact", False))
+        self.use_parts = bool(sy.get("use_parts", False))   # 离线兜底才回传 177MB 分片
         self._last_sync = 0.0
         self._restored_at = 0.0
+        self._last_stack_check = 0.0
+        self._stack_busy = False
         self.lab_base_override = bs.get("lab_base_url")
         self.token_override = bs.get("token")
         self._last_auth_warn = 0.0
@@ -438,8 +441,12 @@ class Supervisor:
             log.warning("计算 pip 增量失败: %s", e)
         k = KernelExec(base, self.cookies, fresh=True)
         try:
-            for local, remote in ((tar, "labstate/userdata.tar.gz"), (pipf, "labstate/pip.txt"),
-                                  (basef, "labstate/baseline.txt"), (deltaf, "labstate/delta.txt")):
+            dsh_home = self.sync_dir / "dsh-home.tgz"
+            pairs = [(tar, "labstate/userdata.tar.gz"), (pipf, "labstate/pip.txt"),
+                     (basef, "labstate/baseline.txt"), (deltaf, "labstate/delta.txt")]
+            if dsh_home.exists():
+                pairs.append((dsh_home, "labstate/dsh-home.tgz"))
+            for local, remote in pairs:
                 if local.exists():
                     self._push_file(base, local, remote, k)
 
@@ -505,6 +512,7 @@ class Supervisor:
         finally:
             k.close()
         for remote, name in (("labstate/opt-dsh.tar.gz", "opt-dsh.tar.gz"),
+                             ("labstate/dsh-home.tgz", "dsh-home.tgz"),
                              ("labstate/userdata.tar.gz", "userdata.tar.gz"),
                              ("labstate/pip.txt", "pip.txt"),
                              ("labstate/baseline.txt", "baseline.txt"),
@@ -535,6 +543,138 @@ class Supervisor:
         self._last_sync = _now()
         tar = self.sync_dir / "userdata.tar.gz"
         log.info("已同步用户态快照 %s MB", round(tar.stat().st_size / 1048576, 2) if tar.exists() else 0)
+
+    def _ensure_stack(self, raw: dict) -> None:
+        """保证 dsh web + 网关在跑：仓库不在就上传瘦身包，wrapper 坏了就重建。"""
+        base, _tok = self._discover_lab(raw)
+        if not base:
+            log.warning("自愈：拿不到 access_url，跳过本轮")
+            return
+        import threading
+
+        if self._stack_busy:
+            self._stack_busy = False  # 线程没收尾也要能重来
+
+        def work():
+            try:
+                self._upload_repo(base)          # 每次都推最新瘦身包，避免旧脚本覆盖
+                self._upload_cloudflare(base)
+                k = KernelExec(base, self.cookies, fresh=True)
+                try:
+                    self._ensure_dsh(base, k)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("dsh 兜底安装失败: %s", e)
+                try:
+                    cmd = (
+                        'D=$HOME/cann_infinite; '
+                        'mkdir -p $D && tar xzf $HOME/cann_infinite_slim.tgz -C $D 2>/dev/null; '
+                        'bash $D/bin/dshstack.sh start >/dev/null 2>&1; '
+                        'bash $D/bin/dshstack.sh status | tail -3'
+                    )
+                    rc, out = k.shell(cmd, timeout=180)
+                    log.info("stack 自愈 rc=%s %s", rc, (out or "").replace("\n", " ")[-160:])
+                finally:
+                    k.close()
+            except Exception as e:  # noqa: BLE001
+                log.warning("stack 自愈失败: %s", e)
+            finally:
+                self._stack_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ensure_dsh(self, base: str, k) -> None:
+        """dsh 不在就装：优先用本地分片（约 1 分钟），再试 npm（2–5 分钟）。"""
+        import base64 as b64mod
+
+        def has_dsh() -> bool:
+            rc, out = k.shell("command -v dsh >/dev/null && dsh --version 2>&1 | head -1", timeout=30)
+            return "0.2.2" in (out or "")
+
+        if has_dsh():
+            k.shell(
+                "command -v pnpm >/dev/null || { sudo -n env PATH=/usr/local/node-v24.19.0/bin:/usr/bin:/bin "
+                "npm install -g --no-audit --no-fund pnpm 2>&1 | tail -1; "
+                "sudo -n ln -sf /usr/local/node-v24.19.0/bin/pnpm /usr/local/bin/pnpm; }",
+                timeout=180,
+            )
+            return
+
+        if self.use_parts:
+            parts = sorted(self.sync_dir.glob("opt-dsh.part-*"))
+            if parts:
+                log.info("用本地分片还原 dsh（%s 片 / %.0fMB）", len(parts),
+                         sum(p.stat().st_size for p in parts) / 1048576)
+                for p in parts:
+                    data = b64mod.b64encode(p.read_bytes()).decode()
+                    self._container_request("PUT", base, f"labstate/{p.name}",
+                                            json={"type": "file", "format": "base64", "content": data})
+                k.shell(
+                    "cat /opt/atomgit/labstate/opt-dsh.part-* > /tmp/dsh.tgz && "
+                    "sudo -n tar -C / -xzpf /tmp/dsh.tgz && rm -f /tmp/dsh.tgz; "
+                    "for b in node npm npx; do sudo -n ln -sf /usr/local/node-v24.19.0/bin/$b /usr/local/bin/$b; done; "
+                    "sudo -n chmod 755 /usr/local/bin/dsh 2>/dev/null; dsh --version 2>&1 | head -1",
+                    timeout=300,
+                )
+                if has_dsh():
+                    return
+
+        log.info("分片不可用，npm 安装中（最长 7 分钟）")
+        install = r"""
+set -u
+sudo -n env PATH=/usr/local/node-v24.19.0/bin:/usr/bin:/bin timeout 420   npm install -g --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.1 @deepseek-ai/dsh-web 2>&1 | tail -2
+B=/usr/local/node-v24.19.0/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+if [ -f "$B" ]; then
+  { echo '#!/bin/sh'; echo "exec /usr/local/node-v24.19.0/bin/node $B \$@"; } | sudo -n tee /usr/local/bin/dsh >/dev/null
+  sudo -n chmod 755 /usr/local/bin/dsh
+fi
+dsh --version 2>&1 | head -1
+""".strip()
+        k.shell(install, timeout=480)
+
+    def _upload_cloudflare(self, base: str) -> None:
+        """把本地 ~/.cloudflared 凭据与 ingress 配置推进容器（小文件）。"""
+        import base64 as b64mod
+        from pathlib import Path as _P
+
+        cf = _P.home() / ".cloudflared"
+        files = [cf / "cert.pem", cf / "d20a87aa-4dc6-4b00-bb90-66ad0369425a.json",
+                 self.root.parent / "cann_infinite_repo" / "bin" / "cf-config.yml"]
+        for f in files:
+            if not f.exists():
+                continue
+            data = b64mod.b64encode(f.read_bytes()).decode()
+            name = "cf-config.yml" if f.name == "cf-config.yml" else f.name
+            self._container_request("PUT", base, f".cloudflared/{name}",
+                                    json={"type": "file", "format": "base64", "content": data})
+
+    def _repo_present(self, base: str) -> bool:
+        try:
+            r = self._container_request("GET", base, "cann_infinite/bin/dshstack.sh",
+                                        params={"content": 0})
+            return r.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _upload_repo(self, base: str) -> None:
+        """把本地仓库打成瘦身包（不含 177MB 分片）传到容器，避免开机依赖 GitHub。"""
+        import base64 as b64mod
+        import subprocess
+        import tempfile
+
+        repo = (self.root.parent / "cann_infinite_repo")
+        if not (repo / "bin" / "dshstack.sh").exists():
+            log.warning("本地没有 cann_infinite_repo，跳过上传")
+            return
+        tar = Path(tempfile.gettempdir()) / "cann_infinite_slim.tgz"
+        subprocess.run(["tar", "-C", str(repo), "-czf", str(tar),
+                        "--exclude=assets/dsh-parts", "--exclude=.git", "."],
+                       check=False, capture_output=True)
+        if not tar.exists():
+            return
+        data = b64mod.b64encode(tar.read_bytes()).decode()
+        r = self._container_request("PUT", base, "cann_infinite_slim.tgz",
+                                    json={"type": "file", "format": "base64", "content": data})
+        log.info("上传瘦身仓库 %.1fMB -> %s", tar.stat().st_size / 1048576, r.status_code)
 
     def _persist_session(self, js: dict) -> None:
         try:
@@ -625,6 +765,30 @@ class Supervisor:
                 return {"status": label, "action": "cooling"}
             self._do_start(raw)
             return {"status": label, "action": "start"}
+
+        # 外网可达性检查（每 2 分钟）：https://<host>/ 必须 200/302
+        if st == 1 and _now() - getattr(self, "_last_url_check", 0) > 120:
+            self._last_url_check = _now()
+            try:
+                import requests as _rq
+                r = _rq.get("https://dsh.zhongmengdong.tech/", timeout=15, allow_redirects=False)
+                if r.status_code not in (200, 302):
+                    log.warning("固定入口 %s 不可用，重启 stack", r.status_code)
+                    self._stack_busy = False
+                    self._last_stack_check = 0
+            except Exception as e:  # noqa: BLE001
+                log.warning("固定入口探测失败: %s", e)
+                self._stack_busy = False
+                self._last_stack_check = 0
+
+        # 已就绪：确保 dsh 全家桶在跑（自愈，幂等）
+        if st == 1 and _now() - self._last_stack_check > 60:
+            self._last_stack_check = _now()
+            log.info("自愈：启动 dsh 全家桶")
+            try:
+                self._ensure_stack(raw)
+            except Exception as e:  # noqa: BLE001
+                log.warning("ensure_stack 失败: %s", e)
 
         # 已就绪：确保恢复脚本跑过（后台线程，不阻塞轮询）
         if st == 1:

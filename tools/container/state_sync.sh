@@ -18,10 +18,13 @@ mkdir -p "$STATE"
 collect() {
   rm -f "$STATE"/userdata.tar*
   tar --exclude='./Ascend' --exclude='./labstate/userdata.tar*' --exclude='./labstate/opt-dsh.tar.gz' --exclude='./labstate/opt-dsh.part-*' --exclude='./labstate/*.bin' --exclude='./labstate/opt-dsh.part-*' --exclude='./labstate/*.zz' --exclude='./labstate/*.txt' --exclude='./labstate/*.json' --exclude='./labstate/state_sync.sh' --exclude='./logs' \
-      --exclude='./.cache' --exclude='./var' --exclude='./log' \
+      --exclude='./.cache' --exclude='./var' --exclude='./log' --exclude='./cann_infinite/assets/dsh-parts' \
       --exclude='*.tar.gz' --exclude='*.run' --exclude='*.whl' \
       --exclude='./.local/lib' --exclude='./.local/share' --exclude='./selfgz*' --exclude='./.npm' --exclude='./.node-gyp' --exclude='./.cache' \
       -C "$HOME_DIR" -czf "$TAR" . 2>/dev/null
+
+  # dsh 用户态单独打小包（凭据、profiles、插件），保证每次开机都能恢复
+  tar -C "$HOME_DIR" -czf "$STATE/dsh-home.tgz" .dsh 2>/dev/null || true
 
   local mb=$(( $(stat -c%s "$TAR" 2>/dev/null || echo 0) / 1048576 ))
   if [ "$mb" -gt "$MAX_MB" ]; then
@@ -54,7 +57,14 @@ collect() {
   ls -lh "$TAR" "$STATE/pip.txt" 2>/dev/null | awk '{print $5, $9}'
 }
 
+restore_dsh_home() {
+  [ -f "$STATE/dsh-home.tgz" ] || return 0
+  echo "恢复 ~/.dsh（凭据 / profiles / 插件）"
+  tar -C "$HOME_DIR" -xzpf "$STATE/dsh-home.tgz" 2>/dev/null || true
+}
+
 restore() {
+  restore_dsh_home
   [ -f "$TAR" ] || { echo "没有快照: $TAR"; return 0; }
   echo "restore $(du -h "$TAR" | cut -f1) -> $HOME_DIR"
   tar -C "$HOME_DIR" -xzpf "$TAR"

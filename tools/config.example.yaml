@@ -27,3 +27,5 @@ bootstrap:
 
 state:
   dir: state
+  # dsh 依赖分片优先（false 则走 npm）
+  use_parts: true
