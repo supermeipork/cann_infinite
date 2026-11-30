@@ -68,7 +68,7 @@ def dump_cookies(cookies: dict[str, str], path: str | Path) -> None:
 class AiHubClient:
     def __init__(
         self,
-        base: str = "https://gitcode.com",
+        base: str = "https://web-api.gitcode.com",
         origin: str = "https://gitcode.com",
         cookies: dict[str, str] | None = None,
         timeout: int = 30,
@@ -80,6 +80,20 @@ class AiHubClient:
         self.origin = origin.rstrip("/")
         self.timeout = timeout
         self.s = requests.Session()
+        self.s.headers.update(
+            {
+                "Origin": "https://gitcode.com",
+                "Referer": "https://gitcode.com/user/meipork/notebook/lab",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": '"Windows"',
+                "Sec-Fetch-Site": "same-site",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            }
+        )
         self.s.headers.update(
             {
                 "User-Agent": user_agent or DEFAULT_UA,
@@ -100,6 +114,8 @@ class AiHubClient:
     # ---------- 底层 ----------
     def _req(self, method: str, path: str, **kw) -> Any:
         url = path if path.startswith(("http://", "https://")) else self.base + path
+        if "__s=aihub" not in url:
+            url += ("&" if "?" in url else "?") + "__s=aihub"
         kw.setdefault("allow_redirects", False)
         r = self.s.request(method, url, timeout=self.timeout, **kw)
 

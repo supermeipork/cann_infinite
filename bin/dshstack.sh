@@ -17,7 +17,7 @@ GATE_LOG="$STATE/gate.log"
 CF_LOG="$STATE/cf.log"
 LOOP_LOG="$STATE/stack.log"
 URL_FILE="$HOME/dshweb.url"
-CF_HOME="$HOME/.cloudflared"
+CF_HOME="$HOME/cfstate"
 CF_BIN="$HOME/tunnel/cloudflared"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOOP_LOG"; }
@@ -29,6 +29,7 @@ alive_port() {
 
 start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
+  if [ -s "$STATE/wb-key" ]; then export WB_API_KEY="$(cat "$STATE/wb-key")"; fi
   # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
   [ -f "$HOME/labstate/dsh-home.tgz" ] && tar -C "$HOME" -xzpf "$HOME/labstate/dsh-home.tgz" 2>/dev/null
   local attempt t code
@@ -82,6 +83,7 @@ ensure_tunnel() {
       && chmod +x "$CF_BIN" || { log "cloudflared 下载失败"; return 1; }
   fi
   [ -f "$CF_HOME/cert.pem" ] || { log "缺少 Cloudflare 凭据"; return 1; }
+  export TUNNEL_ORIGIN_CERT="$CF_HOME/cert.pem"
   [ -f "$CF_HOME/cf-config.yml" ] || { log "缺少 ingress 配置"; return 1; }
   setsid nohup "$CF_BIN" tunnel --config "$CF_HOME/cf-config.yml" run \
     > "$CF_LOG" 2>&1 < /dev/null &

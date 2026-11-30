@@ -522,10 +522,16 @@ class Supervisor:
                 log.debug("拉取 %s 失败 %s", remote, r.status_code)
                 continue
             content = r.json().get("content") or ""
+            data = b64mod.b64decode(content)
             dst = self.sync_dir / name
+            # 关键保护：新实例刚起来时 ~/.dsh 是空的，绝不能拿空包覆盖本地好快照
+            if dst.exists() and dst.stat().st_size > len(data) * 1.2 and len(data) > 0:
+                log.warning("跳过覆盖 %s（本地 %d B > 远端 %d B，疑似空快照）",
+                            name, dst.stat().st_size, len(data))
+                continue
             if dst.exists() and dst.stat().st_size > 0:
                 dst.with_suffix(dst.suffix + ".bak").write_bytes(dst.read_bytes())
-            dst.write_bytes(b64mod.b64decode(content))
+            dst.write_bytes(data)
         # 大文件按分片拉
         try:
             r = self._container_request("GET", base, "labstate", params={"content": 1})
@@ -559,6 +565,28 @@ class Supervisor:
             try:
                 self._upload_repo(base)          # 每次都推最新瘦身包，避免旧脚本覆盖
                 self._upload_cloudflare(base)
+                # 用户态缺失（新 Pod 或服务重启跳过 bootstrap）→ 无论如何恢复一次
+                if self._dsh_present(base) and self._restored_at == 0:
+                    # 服务重启后 _restored_at 归零，但状态其实已就绪：标记一下，否则永远不采集
+                    self._restored_at = _now()
+                    log.info("~/.dsh 已存在，标记恢复完成（允许快照采集）")
+                k0 = KernelExec(base, self.cookies, fresh=True)
+                try:
+                    rc0, out0 = k0.shell(
+                        "n=$(find $HOME/.dsh/sessions -name '*.zstd' 2>/dev/null | wc -l); "
+                        "[ -d $HOME/.dsh/profiles ] && echo \"ok:$n\" || echo missing", timeout=40)
+                finally:
+                    k0.close()
+                probe = (out0 or "").strip().splitlines()[-1] if out0 else "missing"
+                if probe.startswith("ok") and self._restored_at == 0:
+                    self._restored_at = _now()   # 状态已在，允许采集
+                if probe == "missing":
+                    log.info("检测到 ~/.dsh 缺失，执行状态恢复")
+                    try:
+                        self._sync_restore(base)
+                        self._restored_at = _now()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("状态恢复失败: %s", e)
                 k = KernelExec(base, self.cookies, fresh=True)
                 try:
                     self._ensure_dsh(base, k)
@@ -636,6 +664,12 @@ dsh --version 2>&1 | head -1
         import base64 as b64mod
         from pathlib import Path as _P
 
+        # 目录不存在时 contents API 的 PUT 会 500，先建目录
+        try:
+            self._container_request("PUT", base, "cfstate",
+                                    json={"type": "directory"})
+        except Exception:  # noqa: BLE001
+            pass
         cf = _P.home() / ".cloudflared"
         files = [cf / "cert.pem", cf / "d20a87aa-4dc6-4b00-bb90-66ad0369425a.json",
                  self.root.parent / "cann_infinite_repo" / "bin" / "cf-config.yml"]
@@ -644,8 +678,17 @@ dsh --version 2>&1 | head -1
                 continue
             data = b64mod.b64encode(f.read_bytes()).decode()
             name = "cf-config.yml" if f.name == "cf-config.yml" else f.name
-            self._container_request("PUT", base, f".cloudflared/{name}",
-                                    json={"type": "file", "format": "base64", "content": data})
+            r = self._container_request("PUT", base, f"cfstate/{name}",
+                                        json={"type": "file", "format": "base64", "content": data})
+            log.info("上传 Cloudflare 凭据 %s -> %s", name, r.status_code)
+
+    def _dsh_present(self, base: str) -> bool:
+        try:
+            r = self._container_request("GET", base, ".dsh/profiles/web/cordis.yml",
+                                        params={"content": 0})
+            return r.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
 
     def _repo_present(self, base: str) -> bool:
         try:
@@ -828,7 +871,8 @@ dsh --version 2>&1 | head -1
                 self.state.get("booted_gen") == self._current_gen
                 and self.state.get("last_status") == 1
                 and not (self._boot_thread and self._boot_thread.is_alive())
-                and _now() - self._restored_at > 900   # 恢复后 15 分钟内不回采，避免把刚恢复的状态又覆盖掉
+                and self._restored_at > 0              # 恢复都没跑过就绝不回采（否则空状态会覆盖好快照）
+                and _now() - self._restored_at > 180   # 恢复后 3 分钟内不回采（有空包保护兜底）
             )
             if (self.sync_enabled and ready_for_sync
                     and _now() - self._last_sync > self.sync_interval):
