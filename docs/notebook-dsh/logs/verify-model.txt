@@ -1,0 +1,6 @@
+# UI 真实发消息
+你: 你好，这是一条持久化测试消息，请回复 OK
+AI: OK
+Completed in 1s · Usage 9K tok · Cache hit 95% · 83 tok/s
+# 服务端
+[llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s)

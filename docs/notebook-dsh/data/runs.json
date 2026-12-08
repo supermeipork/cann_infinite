@@ -1,0 +1,26 @@
+{
+  "schema": "notebook-dsh/runs@1",
+  "unit": "seconds from instance open to public entry returning 200",
+  "runs": [
+    {"id": 1,  "ts": "2026-11-29T20:38:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "引导脚本 wait 卡死（npm 子进程僵住）"},
+    {"id": 2,  "ts": "2026-11-29T20:52:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "同上；改为轮询等待"},
+    {"id": 3,  "ts": "2026-11-29T21:09:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "dsh wrapper 未生成（npm bin 链接缺失）"},
+    {"id": 4,  "ts": "2026-11-29T21:22:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "同上"},
+    {"id": 5,  "ts": "2026-11-29T21:44:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "Jupyter 重启清空 /usr/local"},
+    {"id": 6,  "ts": "2026-11-29T22:08:00+08:00", "kind": "recycle", "seconds": 786,  "ok": false, "manual": true,  "note": "网关 GATE_LOG 未定义，永不启动"},
+    {"id": 7,  "ts": "2026-11-30T00:37:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "retries 参数错误，自愈线程抛异常"},
+    {"id": 8,  "ts": "2026-11-30T01:09:00+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "陈旧 stack.pid，看门狗不启动"},
+    {"id": 9,  "ts": "2026-11-30T01:46:00+08:00", "kind": "recycle", "seconds": 751,  "ok": false, "manual": true,  "note": "cloudflared 下载被截断"},
+    {"id": 10, "ts": "2026-11-30T01:59:24+08:00", "kind": "recycle", "seconds": 322,  "ok": true,  "manual": false, "note": "Cycle 6 · 首次零干预通过"},
+    {"id": 11, "ts": "2026-11-30T02:08:01+08:00", "kind": "recycle", "seconds": 291,  "ok": true,  "manual": false, "note": "Cycle 7"},
+    {"id": 12, "ts": "2026-11-30T02:15:44+08:00", "kind": "recycle", "seconds": 306,  "ok": true,  "manual": false, "note": "Cycle 8"},
+    {"id": 13, "ts": "2026-11-30T02:22:54+08:00", "kind": "cold",    "seconds": 305,  "ok": true,  "manual": false, "note": "清空 ~/.dsh、~/.dshweb、.cloudflared、tunnel、仓库"},
+    {"id": 14, "ts": "2026-11-30T12:28:23+08:00", "kind": "recycle", "seconds": 793,  "ok": false, "manual": true,  "note": "凭据目录改 cfstate 期间"},
+    {"id": 15, "ts": "2026-11-30T13:06:55+08:00", "kind": "recycle", "seconds": 117,  "ok": true,  "manual": false, "note": "最快一次（依赖已缓存）"},
+    {"id": 16, "ts": "2026-12-01T00:00:00+08:00", "kind": "platform", "seconds": null, "ok": false, "manual": false, "note": "API 换域名，守护进程失明，实例停止一周"},
+    {"id": 17, "ts": "2026-12-08T10:08:00+08:00", "kind": "repair",  "seconds": 1200, "ok": false, "manual": true,  "note": "修 API base + refresh 域名"},
+    {"id": 18, "ts": "2026-12-08T12:09:23+08:00", "kind": "recycle", "seconds": null, "ok": false, "manual": true,  "note": "labstate 目录不存在 → 恢复 500"},
+    {"id": 19, "ts": "2026-12-08T12:19:00+08:00", "kind": "repair",  "seconds": null, "ok": false, "manual": true,  "note": "cloudflared 2.0MB 坏文件 + Text file busy"},
+    {"id": 20, "ts": "2026-12-08T12:24:00+08:00", "kind": "repair",  "seconds": null, "ok": true,  "manual": true,  "note": "分片补齐 37.8MB，入口 200"}
+  ]
+}

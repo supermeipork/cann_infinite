@@ -1,0 +1,31 @@
+{
+  "schema": "notebook-dsh/components@1",
+  "layers": ["platform", "channel", "env", "service", "egress"],
+  "components": [
+    {"name": "labctl supervisor", "layer": "control", "location": "WSL systemd --user (labctl.service)",
+     "role": "查平台状态、启实例、推快照/凭据、自愈 stack、健康探测",
+     "recovery": "系统自启", "size": null},
+    {"name": "dsh web", "layer": "service", "location": "container 127.0.0.1:3081",
+     "role": "Harness Web 服务（--profile web）", "recovery": "188MB 分片 + 启动自校验", "size": "~800MB 展开"},
+    {"name": "dshgate", "layer": "service", "location": "container 127.0.0.1:3090",
+     "role": "token→cookie，Origin 改写，WS 转发；浏览器免 token",
+     "recovery": "仓库 2.4MB 瘦身包", "size": "7.5KB"},
+    {"name": "cloudflared", "layer": "egress", "location": "container /opt/atomgit/tunnel/cloudflared",
+     "role": "命名隧道客户端，固定域名出口", "recovery": "37MB / 2 片自动拼装", "size": "37,846,263 B"},
+    {"name": "cann_infinite_slim.tgz", "layer": "channel", "location": "contents API labstate/",
+     "role": "仓库瘦身包（bin/scripts/docs，不含大资产）", "recovery": "每次自愈推送", "size": "2.4MB"},
+    {"name": "dsh-home.tgz", "layer": "channel", "location": "contents API labstate/",
+     "role": "~/.dsh 快照：会话、插件、profile 配置、credential grant",
+     "recovery": "仅当 ~/.dsh 缺失时铺回", "size": "1.4MB"},
+    {"name": "userdata.tar.gz", "layer": "channel", "location": "contents API labstate/",
+     "role": "HOME 其余部分（含 .dshweb/api-key）", "recovery": "容错推送（413 不致命）", "size": "26~54MB"},
+    {"name": "opt-dsh.part-*", "layer": "channel", "location": "contents API labstate/",
+     "role": "dsh 依赖分片", "recovery": "dsh 缺失时拼装", "size": "188MB / 10 片"},
+    {"name": "cf.part-*", "layer": "channel", "location": "contents API labstate/",
+     "role": "cloudflared 分片", "recovery": "二进制缺失或 <20MB 时拼装", "size": "37MB / 2 片"},
+    {"name": "cfstate/", "layer": "channel", "location": "container /opt/atomgit/cfstate/",
+     "role": "Cloudflare cert.pem + 隧道凭据 + ingress 配置", "recovery": "每次自愈推送", "size": "~3KB"}
+  ],
+  "ports": {"dsh_web": 3081, "gateway": 3090, "jupyter": 8888},
+  "public_entry": "https://dsh.zhongmengdong.tech/"
+}

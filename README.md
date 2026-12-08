@@ -174,3 +174,23 @@ dsh 有 browser-trust fence（按 Origin/Host 校验）和会话 cookie。两跳
 
 所以固定入口只做一次 302：`/proxy/3091/` → `/proxy/3081/?token=<当前>`，
 让浏览器直连 dsh 自己的端口，fence 和 WebSocket 都是原生行为。见 `bin/dshredirect.py`。
+
+## 运维档案：GitCode Notebook 上跑 dsh
+
+平台每 2 小时销毁容器、无开机脚本；这套东西在容器外补了控制面，
+做到"打开固定域名即用，重启零操作"。
+
+👉 [`docs/notebook-dsh/`](docs/notebook-dsh/README.md)
+
+| 章节 | 内容 |
+|---|---|
+| [01 总结](docs/notebook-dsh/01-summary.md) | 做了什么、得到什么、代价多少 |
+| [02 工作成果](docs/notebook-dsh/02-results.md) | 可用状态清单与实测数字 |
+| [03 技术原理](docs/notebook-dsh/03-principles.md) | 五层结构、认证与围栏、恢复时序 |
+| [04 方案选型](docs/notebook-dsh/04-design-choices.md) | 为什么是命名隧道/分片/小快照 |
+| [05 成功经验](docs/notebook-dsh/05-successes.md) | 10 条可复用方法论 |
+| [06 失败教训](docs/notebook-dsh/06-pitfalls.md) | **15 个真实故障**：现象/根因/修法 |
+| [07 证据层](docs/notebook-dsh/07-evidence.md) | 原始命令与输出 |
+| [08 应用落库](docs/notebook-dsh/08-runs.md) | 20 次部署/重启的完整时间线 |
+
+机器可读：`docs/notebook-dsh/data/{runs,components,incidents}.json`

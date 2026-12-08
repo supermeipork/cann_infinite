@@ -1,0 +1,20 @@
+{
+  "schema": "notebook-dsh/incidents@1",
+  "incidents": [
+    {"id": 1, "title": "WS 握手成功但秒断", "root": "tornado websocket_connect 无 headers 参数", "fix": "改用 HTTPRequest 传 headers", "guard": "以浏览器 0 error 为验收"},
+    {"id": 2, "title": "反代下 /api 全 403", "root": "jupyter-server-proxy 拦 /api 子路径", "fix": "改用 Cloudflare 命名隧道", "guard": "抓包确认路径"},
+    {"id": 3, "title": "网关必然 401/403", "root": "cookie 绑定签发 Host + fence 要求同源", "fix": "登录不带 Host，转发改写 Origin", "guard": "三组合对照实验"},
+    {"id": 4, "title": "Origin 改写无效", "root": "HTTP 头名大小写敏感匹配", "fix": "k.lower() 归一化", "guard": "代码评审"},
+    {"id": 5, "title": "端口清理静默失效", "root": "镜像无 fuser，错误被 2>/dev/null 吞", "fix": "改 pkill + 启动自校验", "guard": "不静默吞清理类错误"},
+    {"id": 6, "title": "空快照覆盖好快照（数据丢失）", "root": "恢复被跳过 + 采集无限定覆盖", "fix": "体积校验 + 未恢复不采集 + 恢复后冷静期", "guard": "覆盖前合理性检查"},
+    {"id": 7, "title": "一周未采集", "root": "booted_gen 陈旧导致门禁永假", "fix": "去掉该条件，保留状态/恢复/间隔", "guard": "门禁需心跳日志"},
+    {"id": 8, "title": "凭据上传全 400", "root": "contents API 拒绝创建隐藏目录 .cloudflared", "fix": "改 cfstate/", "guard": "区分 400(拒绝) 与 500(不存在)"},
+    {"id": 9, "title": "平台 API 404", "root": "域名迁移 gitcode.com → web-api.gitcode.com，且需 __s=aihub+浏览器头", "fix": "改 base/origin + headers", "guard": "Playwright 抓真实 XHR"},
+    {"id": 10, "title": "每天失联一次", "root": "refresh 仍走旧域名", "fix": "refresh 用新 base", "guard": "迁移时全量 grep 域名"},
+    {"id": 11, "title": "隧道 1033", "root": "cloudflared 下载截断 2.3MB 且 curl 返回成功", "fix": "大小校验 + 分片入库", "guard": "下载后校验字节数"},
+    {"id": 12, "title": "新 Pod 不启动看门狗", "root": "PVC 上的陈旧 stack.pid", "fix": "校验 /proc/<pid>/cmdline", "guard": "PID 文件需带进程名校验"},
+    {"id": 13, "title": "新配置被冲掉", "root": "启动时无条件铺回快照", "fix": "仅 ~/.dsh 缺失时铺回", "guard": "恢复与启动分离判断"},
+    {"id": 14, "title": "恢复中途 413 中断", "root": "54MB 大包超限且无容错", "fix": "小文件优先 + 单项 try/except", "guard": "恢复流程禁止单点中断"},
+    {"id": 15, "title": "命令神秘空输出", "root": "pkill/pgrep -f 匹配到自身 shell", "fix": "变量拼接或脚本文件执行", "guard": "禁止在命令行内出现待匹配串"}
+  ]
+}
