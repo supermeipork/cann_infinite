@@ -167,3 +167,34 @@
 > 握手成功但不通消息、下载成功但文件不全、启动成功但认证失败、采集成功但采的是空包、恢复成功但恢复的是旧配置。
 >
 > 所以每条链路的验收标准都必须是**端到端的行为**，而不是中间步骤的返回值。
+
+---
+
+## 坑 16 · 文件在，但注册表没登记 → UI 里"什么都没有"
+
+- **现象**：恢复后 `sessions` 目录有 9 个会话、`node_modules/@keenable` 也在，但 UI 显示"没有会话""插件未安装"。
+- **根因**：dsh 的"数据"和"索引"是两份东西：
+  - 会话正文在 `sessions/<proj>/session-*/session.v4.jsonl.zstd`
+  - 但列会话读的是 `storages/workspace.json` 的 `sessionIds`
+  - 插件文件在 `profiles/web/node_modules/`，但加载读的是 `package.json` 的 `dsh.profile.bundles`
+  两份索引一旦被覆盖成旧版，数据全在也"看不见"。
+- **修法**：写了 `dsh-registry-repair.py`，每次启动前：
+  - 扫 `sessions/` 重建 `workspace.json`（**必须带 `createdAt`/`updatedAt`**，否则 session controller 抛 `typert gateway` 错误）
+  - 扫 `profiles/web/node_modules/@*`，把存在但未登记的插件补进 `dependencies` + `bundles`
+- **教训**：**"数据存在"不等于"系统可见"**。快照能保存文件，保存不了引用关系；引用关系必须单独校验并自愈。
+
+---
+
+## 坑 17 · 每 60 秒白传 2.4MB（自愈太勤）
+
+- **现象**：30 分钟里"上传瘦身仓库"26 次（62MB）、"已同步用户态快照"14 次（≈600MB）、cloudflared 凭据 78 次。
+- **根因**：
+  1. 自愈循环每 60s 无条件重推仓库包；
+  2. 打包用 `tar` 带 mtime，**同样的内容每次字节都不同**，简单哈希去重无效；
+  3. 采集不看远端是否变化，每次都全量拉。
+- **修法**：
+  - 对**仓库文件内容**做哈希（忽略 mtime/.git/大资产），内容不变就跳过打包与上传；
+  - 采集前先查远端的 `size`，与本地一致就跳过下载；
+  - 大包 `userdata.tar.gz` 默认不再生成（`SNAPSHOT_FULL=1` 才打）；
+  - 健康时自愈心跳从 60s 降到 300s（入口不通时立刻归零触发）。
+- **效果**：30 分钟内仓库上传 26→0、cloudflared 上传 78→0、采集流量 ≈600MB→≈40MB。
