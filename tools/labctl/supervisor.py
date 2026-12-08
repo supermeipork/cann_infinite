@@ -576,6 +576,10 @@ class Supervisor:
         def work():
             try:
                 self._upload_repo(base)          # 每次都推最新瘦身包，避免旧脚本覆盖
+                try:
+                    self._ensure_cloudflared(base)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cloudflared 兜底失败: %s", e)
                 self._upload_cloudflare(base)
                 # 用户态缺失（新 Pod 或服务重启跳过 bootstrap）→ 无论如何恢复一次
                 if self._dsh_present(base) and self._restored_at == 0:
@@ -693,6 +697,48 @@ dsh --version 2>&1 | head -1
             r = self._container_request("PUT", base, f"cfstate/{name}",
                                         json={"type": "file", "format": "base64", "content": data})
             log.info("上传 Cloudflare 凭据 %s -> %s", name, r.status_code)
+
+    def _ensure_cloudflared(self, base: str) -> None:
+        """容器里没有可用的 cloudflared 时，用本地分片上传并拼装（不依赖 ghfast）。"""
+        import base64 as b64mod
+
+        parts = sorted(self.sync_dir.glob("cf.part-*"))
+        if not parts:
+            return
+        # 容器里的二进制是否够大（37MB 左右）
+        try:
+            rc, out = self._container_shell_probe(base)
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            size = int((out or "0").strip().splitlines()[-1] or 0)
+        except Exception:  # noqa: BLE001
+            size = 0
+        if size >= 20_000_000:
+            return
+        log.info("cloudflared 缺失/不完整（%s 字节），上传 %s 个分片", size, len(parts))
+        for p in parts:
+            data = b64mod.b64encode(p.read_bytes()).decode()
+            self._container_request("PUT", base, f"labstate/{p.name}",
+                                    json={"type": "file", "format": "base64", "content": data})
+        k = KernelExec(base, self.cookies, fresh=True)
+        try:
+            k.shell(
+                "mkdir -p $HOME/tunnel && cat $HOME/labstate/cf.part-* > $HOME/tunnel/cloudflared.new && "
+                "chmod +x $HOME/tunnel/cloudflared.new && mv -f $HOME/tunnel/cloudflared.new $HOME/tunnel/cloudflared && "
+                "rm -f $HOME/labstate/cf.part-*; "
+                "$HOME/tunnel/cloudflared --version 2>&1 | head -1",
+                timeout=120,
+            )
+        finally:
+            k.close()
+
+    def _container_shell_probe(self, base: str) -> tuple[int, str]:
+        k = KernelExec(base, self.cookies, fresh=True)
+        try:
+            return k.shell("stat -c%s $HOME/tunnel/cloudflared 2>/dev/null || echo 0", timeout=40)
+        finally:
+            k.close()
 
     def _dsh_present(self, base: str) -> bool:
         try:
