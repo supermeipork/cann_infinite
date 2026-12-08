@@ -76,18 +76,32 @@ start_gate() {
 }
 
 ensure_tunnel() {
-  if [ ! -x "$CF_BIN" ]; then
+  if [ ! -x "$CF_BIN" ] || [ "$(stat -c%s "$CF_BIN" 2>/dev/null || echo 0)" -lt 20000000 ]; then
     mkdir -p "$(dirname "$CF_BIN")"
-    curl -fsSL --max-time 200 -o "$CF_BIN" \
-      https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
-      && chmod +x "$CF_BIN" || { log "cloudflared 下载失败"; return 1; }
+    local tmp="$CF_BIN.new" ok=0
+    for url in \
+      "https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" \
+      "https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"; do
+      rm -f "$tmp"
+      curl -fsSL --max-time 240 -o "$tmp" "$url" 2>/dev/null || true
+      if [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" -ge 20000000 ]; then ok=1; break; fi
+    done
+    if [ "$ok" = "1" ]; then
+      chmod +x "$tmp" && mv -f "$tmp" "$CF_BIN"
+      log "cloudflared 下载完成 $(stat -c%s "$CF_BIN") 字节"
+    else
+      log "!! cloudflared 下载失败（全部镜像）"; rm -f "$tmp"; return 1
+    fi
   fi
   [ -f "$CF_HOME/cert.pem" ] || { log "缺少 Cloudflare 凭据"; return 1; }
   export TUNNEL_ORIGIN_CERT="$CF_HOME/cert.pem"
   [ -f "$CF_HOME/cf-config.yml" ] || { log "缺少 ingress 配置"; return 1; }
+  pkill -f "tunnel --config" 2>/dev/null || true
+  sleep 1
   setsid nohup "$CF_BIN" tunnel --config "$CF_HOME/cf-config.yml" run \
     > "$CF_LOG" 2>&1 < /dev/null &
-  sleep 6
+  sleep 8
   grep -qi "Registered tunnel connection" "$CF_LOG" && log "tunnel up" || log "tunnel 尚未注册"
 }
 
