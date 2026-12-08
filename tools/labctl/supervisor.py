@@ -454,7 +454,7 @@ class Supervisor:
             if keyf.exists():
                 pairs.append((keyf, "labstate/api-key"))
             pairs += [(pipf, "labstate/pip.txt"), (basef, "labstate/baseline.txt"),
-                      (deltaf, "labstate/delta.txt"), (tar, "labstate/userdata.tar.gz")]
+                      (deltaf, "labstate/delta.txt")]   # userdata.tar.gz 必 413，不再尝试
             for local, remote in pairs:
                 if local.exists():
                     try:
@@ -476,6 +476,13 @@ class Supervisor:
 
             rc, out = k.shell("bash /opt/atomgit/labstate/state_sync.sh restore", timeout=600)
             log.info("恢复完成 rc=%s %s", rc, (out or "")[-200:].replace("\n", " "))
+            rc2, n2 = k.shell("find $HOME/.dsh/sessions -name '*.zstd' 2>/dev/null | wc -l", timeout=40)
+            n_sess = int((n2 or "0").strip() or 0)
+            expect = self._host_sessions
+            if n_sess < expect:
+                log.warning("恢复校验失败：sessions=%s < 期望 %s，本次不算恢复成功", n_sess, expect)
+                return
+            log.info("恢复校验通过：sessions=%s", n_sess)
             self._restored_at = _now()
         finally:
             k.close()
@@ -513,6 +520,19 @@ class Supervisor:
                 if n.lower() not in base and re.match(r"^[A-Za-z0-9_.\-]+==\d", s):
                     lines.append(s)
         return "\n".join(lines) + ("\n" if lines else "")
+
+    @property
+    def _host_sessions(self) -> int:
+        """本地快照里有多少个会话文件（用 tar 列表统计，1.4MB 包，秒级）。"""
+        p = self.sync_dir / "dsh-home.tgz"
+        if not p.exists():
+            return 0
+        try:
+            import subprocess
+            out = subprocess.run(["tar", "-tzf", str(p)], capture_output=True, text=True, timeout=20).stdout
+            return sum(1 for line in out.splitlines() if line.endswith(".zstd"))
+        except Exception:  # noqa: BLE001
+            return 0
 
     def _sync_pull(self, base: str) -> None:
         """容器内打快照 -> 拉到本地 state/userdata。"""
@@ -768,7 +788,7 @@ dsh --version 2>&1 | head -1
             return
         tar = Path(tempfile.gettempdir()) / "cann_infinite_slim.tgz"
         subprocess.run(["tar", "-C", str(repo), "-czf", str(tar),
-                        "--exclude=assets/dsh-parts", "--exclude=.git", "."],
+                        "--exclude=assets/dsh-parts", "--exclude=assets/cf", "--exclude=docs", "--exclude=.git", "."],
                        check=False, capture_output=True)
         if not tar.exists():
             return

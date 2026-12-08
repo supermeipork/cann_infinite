@@ -31,6 +31,10 @@ start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
   if [ -s "$STATE/wb-key" ]; then export WB_API_KEY="$(cat "$STATE/wb-key")"; fi
   # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
+  # 启动前修一次注册表：会话文件在但 workspace.json 没登记时，UI 会显示"没有会话"
+  if [ -x "$HOME/cann_infinite/bin/dsh-registry-repair.py" ] && [ -d "$HOME/.dsh/sessions" ]; then
+    /opt/venv/bin/python "$HOME/cann_infinite/bin/dsh-registry-repair.py" >> "$LOOP_LOG" 2>&1 || true
+  fi
   # 仅在 ~/.dsh 缺失时铺回快照；已存在就不要覆盖，否则每次重启都会把新配置冲掉
   if [ ! -d "$HOME/.dsh/profiles/web" ] && [ -f "$HOME/labstate/dsh-home.tgz" ]; then
     tar -C "$HOME" -xzpf "$HOME/labstate/dsh-home.tgz" 2>/dev/null && log "已从快照恢复 ~/.dsh"
