@@ -545,10 +545,18 @@ class Supervisor:
             k.close()
         for remote, name in (("labstate/opt-dsh.tar.gz", "opt-dsh.tar.gz"),
                              ("labstate/dsh-home.tgz", "dsh-home.tgz"),
-                             ("labstate/userdata.tar.gz", "userdata.tar.gz"),
                              ("labstate/pip.txt", "pip.txt"),
                              ("labstate/baseline.txt", "baseline.txt"),
                              ("labstate/meta.json", "meta.json")):
+            meta = self._container_request("GET", base, remote, params={"content": 0})
+            if meta.status_code == 200:
+                try:
+                    m = meta.json()
+                    dst0 = self.sync_dir / name
+                    if dst0.exists() and m.get("size") == dst0.stat().st_size:
+                        continue          # 大小一致就跳过下载
+                except Exception:  # noqa: BLE001
+                    pass
             r = self._container_request("GET", base, remote, params={"content": 1, "format": "base64"})
             if r.status_code != 200:
                 log.debug("拉取 %s 失败 %s", remote, r.status_code)
@@ -595,7 +603,7 @@ class Supervisor:
 
         def work():
             try:
-                self._upload_repo(base)          # 每次都推最新瘦身包，避免旧脚本覆盖
+                self._upload_repo(base)      # 内部按内容 hash 去重
                 try:
                     self._ensure_cloudflared(base)
                 except Exception as e:  # noqa: BLE001
@@ -712,6 +720,8 @@ dsh --version 2>&1 | head -1
         for f in files:
             if not f.exists():
                 continue
+            if not self._need_upload("cf-" + f.name, f):
+                continue
             data = b64mod.b64encode(f.read_bytes()).decode()
             name = "cf-config.yml" if f.name == "cf-config.yml" else f.name
             r = self._container_request("PUT", base, f"cfstate/{name}",
@@ -776,6 +786,44 @@ dsh --version 2>&1 | head -1
         except Exception:  # noqa: BLE001
             return False
 
+    def _local_hash(self, p) -> str:
+        import hashlib
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _tree_hash(self, root) -> str:
+        """对仓库文件内容做哈希（与 mtime 无关），用于判断是否需要重传。"""
+        import hashlib
+        h = hashlib.sha256()
+        for f in sorted(root.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(root).as_posix()
+            if rel.startswith(".git/") or rel.startswith("assets/dsh-parts/") or rel.startswith("assets/cf/"):
+                continue
+            h.update(rel.encode())
+            h.update(b"\0")
+            try:
+                h.update(f.read_bytes())
+            except Exception:  # noqa: BLE001
+                pass
+        return h.hexdigest()
+
+    def _need_upload(self, key: str, p, tree_hash: str | None = None) -> bool:
+        """同一个文件内容没变就不重复上传（省带宽）。"""
+        marker = self.sync_dir / f".{key}.sha256"
+        try:
+            cur = tree_hash or self._local_hash(p)
+        except Exception:  # noqa: BLE001
+            return True
+        if marker.exists() and marker.read_text().strip() == cur:
+            return False
+        marker.write_text(cur)
+        return True
+
     def _upload_repo(self, base: str) -> None:
         """把本地仓库打成瘦身包（不含 177MB 分片）传到容器，避免开机依赖 GitHub。"""
         import base64 as b64mod
@@ -786,11 +834,14 @@ dsh --version 2>&1 | head -1
         if not (repo / "bin" / "dshstack.sh").exists():
             log.warning("本地没有 cann_infinite_repo，跳过上传")
             return
-        tar = Path(tempfile.gettempdir()) / "cann_infinite_slim.tgz"
+        tar = self.sync_dir / "cann_infinite_slim.tgz"
         subprocess.run(["tar", "-C", str(repo), "-czf", str(tar),
                         "--exclude=assets/dsh-parts", "--exclude=assets/cf", "--exclude=docs", "--exclude=.git", "."],
                        check=False, capture_output=True)
         if not tar.exists():
+            return
+        if not self._need_upload("slim", tar, tree_hash=self._tree_hash(repo)):
+            log.debug("瘦身包无变化，跳过上传")
             return
         data = b64mod.b64encode(tar.read_bytes()).decode()
         r = self._container_request("PUT", base, "cann_infinite_slim.tgz",
@@ -903,7 +954,8 @@ dsh --version 2>&1 | head -1
                 self._last_stack_check = 0
 
         # 已就绪：确保 dsh 全家桶在跑（自愈，幂等）
-        if st == 1 and _now() - self._last_stack_check > 60:
+        # 健康时 5 分钟一次心跳即可；入口不通时上面已把 _last_stack_check 归零
+        if st == 1 and _now() - self._last_stack_check > 300:
             self._last_stack_check = _now()
             log.info("自愈：启动 dsh 全家桶")
             try:

@@ -17,6 +17,10 @@ mkdir -p "$STATE"
 
 collect() {
   rm -f "$STATE"/userdata.tar*
+  if [ "${SNAPSHOT_FULL:-0}" != "1" ]; then
+    echo "跳过 userdata 大包（SNAPSHOT_FULL=1 可开启）"
+    return 0
+  fi
   tar --exclude='./Ascend' --exclude='./labstate/userdata.tar*' --exclude='./labstate/opt-dsh.tar.gz' --exclude='./labstate/opt-dsh.part-*' --exclude='./labstate/*.bin' --exclude='./labstate/opt-dsh.part-*' --exclude='./labstate/*.zz' --exclude='./labstate/*.txt' --exclude='./labstate/*.json' --exclude='./labstate/state_sync.sh' --exclude='./logs' \
       --exclude='./.cache' --exclude='./var' --exclude='./log' --exclude='./cann_infinite/assets/dsh-parts' \
       --exclude='*.tar.gz' --exclude='*.run' --exclude='*.whl' \
