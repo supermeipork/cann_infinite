@@ -441,14 +441,26 @@ class Supervisor:
             log.warning("计算 pip 增量失败: %s", e)
         k = KernelExec(base, self.cookies, fresh=True)
         try:
+            try:
+                self._container_request("PUT", base, "labstate", json={"type": "directory"})
+            except Exception:  # noqa: BLE001
+                pass
             dsh_home = self.sync_dir / "dsh-home.tgz"
-            pairs = [(tar, "labstate/userdata.tar.gz"), (pipf, "labstate/pip.txt"),
-                     (basef, "labstate/baseline.txt"), (deltaf, "labstate/delta.txt")]
+            keyf = self.sync_dir / "api-key"
+            # 小文件优先（dsh-home 里就有插件、会话、凭据），大包最后且失败不致命
+            pairs = []
             if dsh_home.exists():
                 pairs.append((dsh_home, "labstate/dsh-home.tgz"))
+            if keyf.exists():
+                pairs.append((keyf, "labstate/api-key"))
+            pairs += [(pipf, "labstate/pip.txt"), (basef, "labstate/baseline.txt"),
+                      (deltaf, "labstate/delta.txt"), (tar, "labstate/userdata.tar.gz")]
             for local, remote in pairs:
                 if local.exists():
-                    self._push_file(base, local, remote, k)
+                    try:
+                        self._push_file(base, local, remote, k)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("推送 %s 失败（继续恢复其余部分）: %s", remote, e)
 
             parts = sorted(self.sync_dir.glob("opt-dsh.part-*")) if self.sync_use_artifact else []
             if parts:
@@ -868,11 +880,9 @@ dsh --version 2>&1 | head -1
             except Exception:  # noqa: BLE001
                 pass
             ready_for_sync = (
-                self.state.get("booted_gen") == self._current_gen
-                and self.state.get("last_status") == 1
-                and not (self._boot_thread and self._boot_thread.is_alive())
+                self.state.get("last_status") == 1
                 and self._restored_at > 0              # 恢复都没跑过就绝不回采（否则空状态会覆盖好快照）
-                and _now() - self._restored_at > 180   # 恢复后 3 分钟内不回采（有空包保护兜底）
+                and _now() - self._restored_at > 60   # 恢复后 3 分钟内不回采（有空包保护兜底）
             )
             if (self.sync_enabled and ready_for_sync
                     and _now() - self._last_sync > self.sync_interval):

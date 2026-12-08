@@ -31,7 +31,10 @@ start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
   if [ -s "$STATE/wb-key" ]; then export WB_API_KEY="$(cat "$STATE/wb-key")"; fi
   # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
-  [ -f "$HOME/labstate/dsh-home.tgz" ] && tar -C "$HOME" -xzpf "$HOME/labstate/dsh-home.tgz" 2>/dev/null
+  # 仅在 ~/.dsh 缺失时铺回快照；已存在就不要覆盖，否则每次重启都会把新配置冲掉
+  if [ ! -d "$HOME/.dsh/profiles/web" ] && [ -f "$HOME/labstate/dsh-home.tgz" ]; then
+    tar -C "$HOME" -xzpf "$HOME/labstate/dsh-home.tgz" 2>/dev/null && log "已从快照恢复 ~/.dsh"
+  fi
   local attempt t code
   for attempt in 1 2 3; do
     pkill -f "bin.js --profile web" 2>/dev/null || true

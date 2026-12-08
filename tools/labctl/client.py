@@ -231,8 +231,8 @@ class AiHubClient:
         if not self.refresh_token:
             raise AuthExpired("没有 refresh_token，需要重新 login")
         r = self.s.post(
-            f"{self.origin}/uc/api/v1/user/token/refresh",
-            params={"refresh_token": self.refresh_token},
+            f"{self.base}/uc/api/v1/user/token/refresh",
+            params={"refresh_token": self.refresh_token, "__s": "aihub"},
             headers={"Authorization": f"Bearer {self.access_token}"} if self.access_token else {},
             timeout=self.timeout,
         )

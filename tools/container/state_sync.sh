@@ -65,6 +65,10 @@ restore_dsh_home() {
 
 restore() {
   restore_dsh_home
+  if [ -s "$STATE/api-key" ]; then
+    mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/api-key" "$HOME_DIR/.dshweb/api-key" && chmod 600 "$HOME_DIR/.dshweb/api-key"
+    echo "已恢复 api-key"
+  fi
   [ -f "$TAR" ] || { echo "没有快照: $TAR"; return 0; }
   echo "restore $(du -h "$TAR" | cut -f1) -> $HOME_DIR"
   tar -C "$HOME_DIR" -xzpf "$TAR"
