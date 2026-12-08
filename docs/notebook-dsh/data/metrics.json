@@ -1,0 +1,27 @@
+{
+  "schema": "notebook-dsh/metrics@1",
+  "window_before": {"minutes": 30, "measured_at": "2026-12-08T23:30+08:00"},
+  "before": {
+    "slim_upload": {"count": 26, "size_mb_each": 2.4, "total_mb": 62},
+    "state_collect": {"count": 14, "size_mb_each": 43, "total_mb": 602},
+    "cloudflare_upload": {"count": 78, "total_mb": 0.2},
+    "stack_heartbeat": {"count": 26}
+  },
+  "window_after": {"minutes": 4, "measured_at": "2026-12-08T23:47+08:00"},
+  "after": {
+    "slim_upload": {"count": 1, "note": "仅重启后首轮，之后哈希命中跳过"},
+    "state_collect": {"count": 2, "size_mb_each": 1.4, "total_mb": 2.8},
+    "cloudflare_upload": {"count": 0},
+    "stack_heartbeat": {"count": 1},
+    "hash_skip": {"count": 2}
+  },
+  "hourly_estimate": {"before_mb": 1300, "after_mb": 40, "reduction": "97%"},
+  "root_causes": [
+    "每 60s 无条件重推仓库包",
+    "tar 带 mtime 导致文件哈希去重失效",
+    "采集不比对远端 size",
+    "43MB userdata 包无法恢复却每 2 分钟生成",
+    "健康时心跳仍为 60s",
+    "瘦身包写 /tmp，重启即丢"
+  ]
+}

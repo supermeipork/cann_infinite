@@ -24,6 +24,7 @@
 | [`06-pitfalls.md`](06-pitfalls.md) | **失败教训与坑**：15 个真实故障，现象/根因/修法 |
 | [`07-evidence.md`](07-evidence.md) | 证据层：原始命令、输出、时间戳 |
 | [`08-runs.md`](08-runs.md) | **每次应用结果落库**：每一次重启/部署的完整时间线 |
+| [`09-optimizations.md`](09-optimizations.md) | **优化记录**：自耗 1.3GB/h → 40MB/h 的全过程 |
 
 ### 数据与日志
 
@@ -32,6 +33,7 @@
 | `data/runs.json` | 机器可读的每次部署/验证记录（时间、耗时、结果、人工介入） |
 | `data/components.json` | 组件清单与各自的大小/来源/恢复方式 |
 | `data/incidents.json` | 故障台账（现象→根因→修复→引入的防护） |
+| `data/metrics.json` | 优化前后流量与频次实测 |
 | `logs/` | 关键日志摘录（启动、恢复、隧道、验证） |
 
 ---
