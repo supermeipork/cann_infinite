@@ -39,7 +39,52 @@ def scan_sessions() -> list[tuple[str, float]]:
     return out
 
 
+KNOWN_SPECS = {
+    "@keenable/dsh-keenable": "github:keenableai/dsh-keenable",
+}
+
+
+def repair_profile() -> None:
+    """node_modules 里有插件但 package.json 没登记 → 补登记（否则插件不会被加载）。"""
+    prof = DSH / "profiles" / "web"
+    pkg_file = prof / "package.json"
+    nm = prof / "node_modules"
+    if not pkg_file.exists() or not nm.is_dir():
+        return
+    extra: list[str] = []
+    for scope in nm.iterdir():
+        if not scope.is_dir() or not scope.name.startswith("@"):
+            continue
+        for pkg in scope.iterdir():
+            name = f"{scope.name}/{pkg.name}"
+            # 只处理"第三方"插件，官方 bundle 由 dsh-base/web-app 自带
+            if scope.name == "@deepseek-ai":
+                continue
+            if (pkg / "package.json").exists():
+                extra.append(name)
+    if not extra:
+        return
+    try:
+        doc = json.loads(pkg_file.read_text())
+    except Exception:  # noqa: BLE001
+        return
+    deps = doc.setdefault("dependencies", {})
+    bundles = doc.setdefault("dsh", {}).setdefault("profile", {}).setdefault("bundles", [])
+    changed = False
+    for name in extra:
+        if name not in deps:
+            deps[name] = KNOWN_SPECS.get(name, "*")
+            changed = True
+        if name not in bundles:
+            bundles.append(name)
+            changed = True
+    if changed:
+        pkg_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2))
+        print(f"[profile] 补登记插件: {', '.join(extra)}")
+
+
 def main() -> None:
+    repair_profile()
     sessions = scan_sessions()
     if not sessions:
         print("[registry] 没有会话文件，跳过")
