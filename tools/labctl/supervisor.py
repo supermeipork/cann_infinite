@@ -354,7 +354,7 @@ class Supervisor:
                 cmds.insert(2, f"python3 -c \"import base64,pathlib;pathlib.Path('/opt/atomgit/labstate/state_sync.sh')"
                                f".write_bytes(base64.b64decode('{sync_b64}'))\"")
             cmds += [
-                f"BOOT_GEN='{gen}' bash /opt/atomgit/.labctl/boot.sh",
+                f"BOOT_GEN='{gen}' {self._boot_env()} bash /opt/atomgit/.labctl/boot.sh",
                 f"printf '%s' '{gen}' > /opt/atomgit/.labctl/boot_id",
             ]
             log.info("上传并执行本地脚本: %s", boot.name)
@@ -362,6 +362,14 @@ class Supervisor:
         cmd = self.boot_cmd_tpl.format(gen=gen)
         log.info("注入 bootstrap: %s", cmd)
         return self._run_remote(base, token, cmd)
+
+    def _boot_env(self) -> str:
+        """把 config.bootstrap.env 拼成 VAR=VAL 前缀。"""
+        env = (self.cfg.get("bootstrap", {}) or {}).get("env") or {}
+        if not isinstance(env, dict):
+            return ""
+        import shlex
+        return " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
 
     def _run_remote(self, base: str, token: str | None, cmd: str) -> tuple[bool, str]:
         """优先 kernel 通道（稳定），失败退回终端 WebSocket。"""

@@ -6,7 +6,8 @@
 #   * STRICT=1 时把镜像自带的 9.2.1 挪走并挂成指向 9.1.0 的软链（可回滚）
 #   * STRIP=1 时删掉我为了远程访问装的额外组件
 #
-#   bash parity_env.sh              # 默认：环境对齐，保留访问工具
+#   bash parity_env.sh              # 默认：装 9.1.0 对齐判题机
+#   SKIP_JUDGE=1 bash parity_env.sh # 跳过 9.1.0/ops，直接用镜像自带 9.2.1（最省事）
 #   STRICT=1 bash parity_env.sh     # 连 9.2.1 一起隐藏
 #   STRICT=1 STRIP=1 bash parity_env.sh
 set -uo pipefail
@@ -82,8 +83,14 @@ if [ ! -x /usr/local/bin/dsh ]; then
   DSH_PID=$!
 fi
 
+SKIP_JUDGE="${SKIP_JUDGE:-0}"
+
 # ---------- 1. 安装到判题机路径 ----------
-if [ ! -f "$JUDGE_HOME/opp/version.info" ]; then   # 用文件判断，防止半截安装被当成成功
+if [ "$SKIP_JUDGE" = "1" ]; then
+  echo "SKIP_JUDGE=1：跳过 9.1.0 toolkit 与 910b ops，直接使用镜像自带 CANN 9.2.1"
+fi
+
+if [ "$SKIP_JUDGE" != "1" ] && [ ! -f "$JUDGE_HOME/opp/version.info" ]; then   # 用文件判断，防止半截安装被当成成功
   as_root mkdir -p "$JUDGE_ROOT"
   # 关键：sudo 下 PATH 被重置，找不到 python3，安装器会直接失败。
   # 所以目录交给当前用户，安装器用普通用户身份跑。
@@ -112,7 +119,9 @@ for d in ops_legacy ops_math ops_nn ops_transformer ops_ras ops_cv ops_oam; do
   [ -d "$KERNEL_DIR/$d" ] && [ ! -L "$KERNEL_DIR/$d" ] || { OPS_OK=0; break; }
 done
 
-if [ "$OPS_OK" != "1" ]; then
+if [ "$SKIP_JUDGE" = "1" ]; then
+  echo "SKIP_JUDGE=1：跳过 910b ops"
+elif [ "$OPS_OK" != "1" ]; then
   if [ -s "$OPS_RUN" ]; then
     echo "安装 910b ops（本地缓存，先清理占位目录）"
     # 清掉软链/半截目录，避免安装器走卸载分支
@@ -140,7 +149,12 @@ else
 fi
 
 # ---------- 2. 全局默认 ----------
-ENV_BODY="# 判题机同款 CANN 环境（parity_env.sh 生成）
+if [ "$SKIP_JUDGE" = "1" ]; then
+  JUDGE_HOME=/usr/local/Ascend/cann-9.2.1
+  JUDGE_ROOT=/usr/local/Ascend
+fi
+
+ENV_BODY="# CANN 环境（parity_env.sh 生成，JUDGE=$SKIP_JUDGE）
 unset ASCEND_HOME_PATH ASCEND_OPP_PATH ASCEND_AICPU_PATH ASCEND_TOOLKIT_HOME ASCEND_CANN_PACKAGE_PATH 2>/dev/null
 export ASCEND_HOME_PATH=$JUDGE_HOME
 export ASCEND_TOOLKIT_HOME=$JUDGE_HOME
