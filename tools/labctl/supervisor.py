@@ -720,10 +720,10 @@ dsh --version 2>&1 | head -1
         for f in files:
             if not f.exists():
                 continue
-            if not self._need_upload("cf-" + f.name, f):
+            name = "cf-config.yml" if f.name == "cf-config.yml" else f.name
+            if not self._need_upload("cf-" + f.name, f, base=base, remote=f"cfstate/{name}"):
                 continue
             data = b64mod.b64encode(f.read_bytes()).decode()
-            name = "cf-config.yml" if f.name == "cf-config.yml" else f.name
             r = self._container_request("PUT", base, f"cfstate/{name}",
                                         json={"type": "file", "format": "base64", "content": data})
             log.info("上传 Cloudflare 凭据 %s -> %s", name, r.status_code)
@@ -812,7 +812,15 @@ dsh --version 2>&1 | head -1
                 pass
         return h.hexdigest()
 
-    def _need_upload(self, key: str, p, tree_hash: str | None = None) -> bool:
+    def _remote_present(self, base: str, remote: str, size: int) -> bool:
+        try:
+            r = self._container_request("GET", base, remote, params={"content": 0})
+            return r.status_code == 200 and int(r.json().get("size") or 0) == size
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _need_upload(self, key: str, p, tree_hash: str | None = None, base: str | None = None,
+                     remote: str | None = None) -> bool:
         """同一个文件内容没变就不重复上传（省带宽）。"""
         marker = self.sync_dir / f".{key}.sha256"
         try:
@@ -820,7 +828,14 @@ dsh --version 2>&1 | head -1
         except Exception:  # noqa: BLE001
             return True
         if marker.exists() and marker.read_text().strip() == cur:
-            return False
+            # 本地没变，但容器里必须确实存在同样大小的文件，否则仍要传（新 Pod 什么都没有）
+            try:
+                size = p.stat().st_size
+            except Exception:  # noqa: BLE001
+                return True
+            if base and remote and self._remote_present(base, remote, size):
+                return False
+            return True
         marker.write_text(cur)
         return True
 
@@ -840,7 +855,8 @@ dsh --version 2>&1 | head -1
                        check=False, capture_output=True)
         if not tar.exists():
             return
-        if not self._need_upload("slim", tar, tree_hash=self._tree_hash(repo)):
+        if not self._need_upload("slim", tar, tree_hash=self._tree_hash(repo),
+                                 base=base, remote="cann_infinite_slim.tgz"):
             log.debug("瘦身包无变化，跳过上传")
             return
         data = b64mod.b64encode(tar.read_bytes()).decode()
