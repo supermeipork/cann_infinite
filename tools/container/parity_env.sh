@@ -122,6 +122,9 @@ unset ASCEND_HOME_PATH ASCEND_OPP_PATH ASCEND_AICPU_PATH ASCEND_TOOLKIT_HOME ASC
 export ASCEND_HOME_PATH=$JUDGE_HOME
 export ASCEND_TOOLKIT_HOME=$JUDGE_HOME
 export ASCEND_OPP_PATH=$JUDGE_HOME/opp
+# 9.1.0 的 aarch64 toolkit 缺 libacl_dvpp*（DVPP 整套），用镜像自带的 9.2.1 库兜底。
+# 顺序很关键：9.1.0 自己的库在前，9.2.1 只补缺失的那几个，实测 aclInit 返回 0。
+export LD_LIBRARY_PATH="$JUDGE_HOME/lib64:/usr/local/Ascend/cann-9.2.1/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:$LD_LIBRARY_PATH"
 . $JUDGE_HOME/set_env.sh 2>/dev/null
 export PATH=$JUDGE_HOME/bin:/usr/local/Ascend/driver/tools:\$PATH
 "

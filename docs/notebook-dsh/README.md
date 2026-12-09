@@ -27,6 +27,7 @@
 | [`09-optimizations.md`](09-optimizations.md) | **优化记录**：自耗 1.3GB/h → 40MB/h 的全过程 |
 | [`10-remote-shell.md`](10-remote-shell.md) | **远程操控**：Web 终端（浏览器） |
 | [`11-agent-access.md`](11-agent-access.md) | **原生 SSH + 给别的 AI 调用的 HTTP API** |
+| [`12-cann-parity.md`](12-cann-parity.md) | **CANN 9.1.0 对齐判题机 + DVPP 缺口解法** |
 
 ### 数据与日志
 

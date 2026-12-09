@@ -32,6 +32,8 @@ PY
 
 start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
+  # CANN 9.1.0 缺 DVPP，用 9.2.1 的库兜底（详见 docs/notebook-dsh/12-cann-parity.md）
+  export LD_LIBRARY_PATH="/home/developer/Ascend/cann-9.1.0/lib64:/usr/local/Ascend/cann-9.2.1/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:${LD_LIBRARY_PATH:-}"
   if [ -s "$STATE/wb-key" ]; then export WB_API_KEY="$(cat "$STATE/wb-key")"; fi
   # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
   # 启动前修一次注册表：会话文件在但 workspace.json 没登记时，UI 会显示"没有会话"
