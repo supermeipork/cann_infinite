@@ -17,6 +17,7 @@ paramiko 是纯 Python，装进现有 venv 即可，无系统依赖。
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import pty
 import select
@@ -25,6 +26,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 from pathlib import Path
 
@@ -71,6 +73,7 @@ class Server(paramiko.ServerInterface):
 
     def check_channel_pty_request(self, channel, term, width, height, pixelwidth,
                                   pixelheight, modes):
+        self.pty_requested = True
         return True
 
     def check_channel_shell_request(self, channel):
@@ -85,10 +88,15 @@ class Server(paramiko.ServerInterface):
 
 def _pump_shell(chan: paramiko.Channel):
     master, slave = pty.openpty()
+    def _child_setup():
+        os.setsid()
+        # 把 slave 设成控制终端，否则 `tty`/`vim`/`top` 会报 "not a tty"
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
     p = subprocess.Popen(
         ["/bin/bash", "-l"],
         stdin=slave, stdout=slave, stderr=slave,
-        preexec_fn=os.setsid, close_fds=True,
+        preexec_fn=_child_setup, close_fds=True,
     )
     os.close(slave)
     try:
@@ -124,7 +132,40 @@ def _pump_shell(chan: paramiko.Channel):
         chan.close()
 
 
-def _run_exec(chan: paramiko.Channel, command: str):
+def _run_exec(chan: paramiko.Channel, command: str, use_pty: bool = False):
+    if use_pty:
+        # ssh -tt host cmd：与真 ssh 一致，给命令分配 tty
+        master, slave = pty.openpty()
+        def _setup():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        p2 = subprocess.Popen(["/bin/bash", "-c", command],
+                              stdin=slave, stdout=slave, stderr=slave,
+                              preexec_fn=_setup, close_fds=True)
+        os.close(slave)
+        try:
+            while True:
+                r, _, _ = select.select([master], [], [], 1.0)
+                if r:
+                    try:
+                        d = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not d:
+                        break
+                    chan.sendall(d)
+                elif p2.poll() is not None:
+                    break
+            chan.send_exit_status(p2.wait())
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                os.close(master)
+            except Exception:  # noqa: BLE001
+                pass
+            chan.close()
+        return
     try:
         p = subprocess.run(["/bin/bash", "-lc", command], capture_output=True, timeout=3600)
         if p.stdout:
@@ -153,7 +194,7 @@ def handle(client: socket.socket):
             return
         srv.event.wait(20)
         if getattr(srv, "command", None):
-            _run_exec(chan, srv.command)
+            _run_exec(chan, srv.command, use_pty=getattr(srv, "pty_requested", False))
         else:
             _pump_shell(chan)
     except Exception as e:  # noqa: BLE001
