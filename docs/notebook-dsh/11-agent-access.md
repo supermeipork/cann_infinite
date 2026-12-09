@@ -270,3 +270,75 @@ print(6*7)          → 42            ← 交互式可用
 - 后台线程持续读 master fd，追加到缓冲
 - `/send` 写入后**等「静默 0.35 秒」**判定命令结束，返回这一轮的增量输出
 - 会话用 `session_id` 索引，`DELETE` 时 `killpg(SIGHUP)` 回收
+
+---
+
+## 八、SSH 延迟的本质与最优用法
+
+结论：**SSH 完全可用，但延迟 ≈ 往返次数 × 450ms**，所以用法决定体验。
+
+### 8.1 延迟拆解（实测）
+
+```
+单次往返（中国 → Cloudflare 边缘 → 隧道 → 容器）    ≈ 450 ms
+```
+
+| 环节 | 往返次数 | 实测耗时 |
+|---|---|---|
+| TCP 建连到本地 relay | 0 | 0.002 s |
+| SSH KEX（密钥交换） | 3~4 | 1.95 ~ 2.38 s |
+| 认证 | 2 | 0.83 ~ 1.19 s |
+| **新建连接合计** | 5~6 | **2.8 ~ 3.6 s** |
+| 单条命令（复用连接） | 2 | **0.95 s** |
+
+后量子 KEX `mlkem768x25519` 在 paramiko（纯 Python）下比 `curve25519-sha256` 多约 0.4 s，
+已在服务端排除（`opts.kex` 过滤掉 `mlkem*`），客户端可用
+`KexAlgorithms curve25519-sha256` 进一步强制。
+
+### 8.2 必配：连接复用（ControlMaster）
+
+```sshconfig
+Host nb
+  HostName ssh.zhongmengdong.tech
+  User atom
+  ProxyCommand cloudflared access ssh --hostname %h
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h-%p
+  ControlPersist 30m
+  KexAlgorithms curve25519-sha256
+```
+
+实测对比：
+
+| 方式 | 单条命令 |
+|---|---|
+| 不复用（每次新建） | **4.3 s** |
+| **复用（ControlMaster）** | **0.95 s**（快 4.5 倍） |
+
+### 8.3 更关键：合并命令
+
+| 做法 | 总耗时 |
+|---|---|
+| 10 次独立 `ssh nb 'cmd'` | 9.5 s |
+| **1 次 `ssh nb 'cmd1; cmd2; ... cmd10'`** | **0.95 s** |
+| HTTP API 10 次（复用） | 5.3 s |
+
+> **一条命令里做完所有事，延迟只算一次往返。**
+> 这是 SSH 跑赢 API 的唯一场景：批量操作（10 条命令 0.95s vs 5.3s）。
+
+### 8.4 结论表
+
+| 场景 | 最优选择 | 延迟 |
+|---|---|---|
+| 交互式操作、vim/top、REPL | `ssh nb`（ControlMaster） | 0.95 s/条，无感 |
+| 批量脚本（一次跑很多命令） | `ssh nb 'cmd1; cmd2; ...'` | **0.95 s 总计** |
+| AI 单条命令、需要结构化返回 | HTTP `/exec` | 0.52 s |
+| AI 需要 cd/env 保持 | HTTP `/session` 或 `ssh nb` | 0.9 s |
+
+### 8.5 想再快只能改物理路径
+
+| 手段 | 效果 | 代价 |
+|---|---|---|
+| Cloudflare Argo Smart Routing | 边缘选路优化（约 -100ms） | 付费 |
+| 自建国内中转机 | 450ms → <50ms（握手 0.3s，命令 0.1s） | 一台服务器 |
+| 直接在内网跑 | 无隧道 | 需公网 IP |

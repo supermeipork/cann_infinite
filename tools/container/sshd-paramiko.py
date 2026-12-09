@@ -36,7 +36,7 @@ PORT = int(os.environ.get("SSHD_PORT", "2222"))
 HOME = Path.home()
 USER_FILE = HOME / ".dshweb" / "ssh-user"
 PASS_FILE = HOME / ".dshweb" / "ssh-pass"
-HOSTKEY = HOME / ".dshweb" / "ssh_host_rsa_key"
+HOSTKEY = HOME / ".dshweb" / "ssh_host_ed25519_key"
 
 
 def _read(p: Path, default: str = "") -> str:
@@ -193,7 +193,26 @@ def handle(client: socket.socket):
     transport = None
     try:
         transport = paramiko.Transport(client)
-        transport.add_server_key(paramiko.RSAKey(filename=str(HOSTKEY)))
+        # 关键：paramiko 默认首选 mlkem768x25519（后量子），纯 Python 实现要 ~2.2s；
+        # 换成 curve25519-sha256 后握手降到亚秒级。
+        try:
+            opts = transport.get_security_options()
+            # 排除后量子 KEX（mlkem768x25519 在纯 Python 下约 2s）；其余保留
+            kept = tuple(k for k in opts.kex if not k.startswith("mlkem"))
+            if kept:
+                opts.kex = kept
+            opts.ciphers = tuple(
+                c for c in opts.ciphers
+                if c in ("aes128-gcm@openssh.com", "aes128-ctr", "aes256-ctr")
+            ) or opts.ciphers
+        except Exception:  # noqa: BLE001
+            pass
+        hk = load_hostkey()
+        if hk is None:
+            print("[sshd] 没有可用 host key", flush=True)
+            transport.close()
+            return
+        transport.add_server_key(hk)
         user = _read(USER_FILE, "atom")
         password = _read(PASS_FILE)   # 为空表示免密登录
         srv = Server(user, password)
@@ -233,9 +252,34 @@ def ensure_hostkey():
     if HOSTKEY.exists():
         return
     HOSTKEY.parent.mkdir(parents=True, exist_ok=True)
-    paramiko.RSAKey.generate(2048).write_private_key_file(str(HOSTKEY))
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from cryptography.hazmat.primitives import serialization
+        sk = ed25519.Ed25519PrivateKey.generate()
+        raw = sk.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        )
+        HOSTKEY.write_bytes(raw)
+    except Exception as e:  # noqa: BLE001
+        print(f"[sshd] ed25519 生成失败，退回 RSA: {e}", flush=True)
+        paramiko.RSAKey.generate(2048).write_private_key_file(
+            str(HOME / ".dshweb" / "ssh_host_rsa_key"))
+        return
     os.chmod(HOSTKEY, 0o600)
     print(f"[sshd] 生成 host key {HOSTKEY}", flush=True)
+
+
+def load_hostkey():
+    for cls, path in ((paramiko.Ed25519Key, HOSTKEY),
+                      (paramiko.RSAKey, HOME / ".dshweb" / "ssh_host_rsa_key")):
+        try:
+            if path.exists():
+                return cls(filename=str(path))
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
 
 def main():
