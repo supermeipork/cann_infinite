@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""极简 SSH 服务器（paramiko 实现），给这个容器一个"原生 ssh"入口。
+
+为什么不用 openssh-server：容器镜像的 apt 源里没有该包
+（`E: Package 'openssh-server' has no installation candidate`），
+Alpine 的 dropbear 走 musl 动态链接，还要拖 zlib/utmps 一整串依赖。
+paramiko 是纯 Python，装进现有 venv 即可，无系统依赖。
+
+能力：
+  - 密码认证（用户名/密码来自 ~/.dshweb/ssh-user、ssh-pass）
+  - exec 通道：ssh atom@host 'cmd'        → 直接跑命令并返回输出与退出码
+  - shell 通道：交互式 PTY（vim/top 可用）
+  - 端口转发不做（够用且更安全）
+
+公网暴露：Cloudflare 命名隧道 ingress 用 tcp://127.0.0.1:2222，
+客户端需一次 `cloudflared access tcp`（见 docs/notebook-dsh/10-remote-shell.md）。
+"""
+from __future__ import annotations
+
+import os
+import pty
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import paramiko
+
+PORT = int(os.environ.get("SSHD_PORT", "2222"))
+HOME = Path.home()
+USER_FILE = HOME / ".dshweb" / "ssh-user"
+PASS_FILE = HOME / ".dshweb" / "ssh-pass"
+HOSTKEY = HOME / ".dshweb" / "ssh_host_rsa_key"
+
+
+def _read(p: Path, default: str = "") -> str:
+    try:
+        return p.read_text().strip() or default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+class Server(paramiko.ServerInterface):
+    def __init__(self, user: str, password: str):
+        self.user = user
+        self.password = password
+        self.event = threading.Event()
+
+    def check_auth_password(self, username, password):
+        if username == self.user and password == self.password:
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_channel_request(self, kind, chanid):
+        if kind == "session":
+            return paramiko.OPEN_SUCCEEDED
+        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def check_channel_pty_request(self, channel, term, width, height, pixelwidth,
+                                  pixelheight, modes):
+        return True
+
+    def check_channel_shell_request(self, channel):
+        self.event.set()
+        return True
+
+    def check_channel_exec_request(self, channel, command):
+        self.command = command.decode("utf-8", "replace")
+        self.event.set()
+        return True
+
+
+def _pump_shell(chan: paramiko.Channel):
+    master, slave = pty.openpty()
+    p = subprocess.Popen(
+        ["/bin/bash", "-l"],
+        stdin=slave, stdout=slave, stderr=slave,
+        preexec_fn=os.setsid, close_fds=True,
+    )
+    os.close(slave)
+    try:
+        while True:
+            r, _, _ = select.select([master, chan], [], [], 1.0)
+            if master in r:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chan.sendall(data)
+            if chan in r:
+                if chan.recv_ready():
+                    d = chan.recv(4096)
+                    if not d:
+                        break
+                    os.write(master, d)
+                else:
+                    break
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGHUP)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            os.close(master)
+        except Exception:  # noqa: BLE001
+            pass
+        chan.close()
+
+
+def _run_exec(chan: paramiko.Channel, command: str):
+    try:
+        p = subprocess.run(["/bin/bash", "-lc", command], capture_output=True, timeout=3600)
+        if p.stdout:
+            chan.sendall(p.stdout)
+        if p.stderr:
+            chan.sendall_stderr(p.stderr)
+        chan.send_exit_status(p.returncode)
+    except Exception as e:  # noqa: BLE001
+        chan.sendall_stderr(f"error: {e}\n".encode())
+        chan.send_exit_status(1)
+    finally:
+        chan.close()
+
+
+def handle(client: socket.socket):
+    transport = None
+    try:
+        transport = paramiko.Transport(client)
+        transport.add_server_key(paramiko.RSAKey(filename=str(HOSTKEY)))
+        user = _read(USER_FILE, "atom")
+        password = _read(PASS_FILE)
+        if not password:
+            print("[sshd] 缺少 ~/.dshweb/ssh-pass，拒绝服务", flush=True)
+            transport.close()
+            return
+        srv = Server(user, password)
+        transport.start_server(server=srv)
+        chan = transport.accept(20)
+        if chan is None:
+            return
+        srv.event.wait(20)
+        if getattr(srv, "command", None):
+            _run_exec(chan, srv.command)
+        else:
+            _pump_shell(chan)
+    except Exception as e:  # noqa: BLE001
+        print(f"[sshd] conn error: {e}", flush=True)
+    finally:
+        try:
+            if transport:
+                transport.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def ensure_hostkey():
+    if HOSTKEY.exists():
+        return
+    HOSTKEY.parent.mkdir(parents=True, exist_ok=True)
+    paramiko.RSAKey.generate(2048).write_private_key_file(str(HOSTKEY))
+    os.chmod(HOSTKEY, 0o600)
+    print(f"[sshd] 生成 host key {HOSTKEY}", flush=True)
+
+
+def main():
+    ensure_hostkey()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", PORT))
+    sock.listen(50)
+    print(f"[sshd] listening 0.0.0.0:{PORT}", flush=True)
+    while True:
+        try:
+            client, addr = sock.accept()
+        except Exception:  # noqa: BLE001
+            continue
+        threading.Thread(target=handle, args=(client,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

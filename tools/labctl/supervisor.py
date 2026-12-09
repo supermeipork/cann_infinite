@@ -453,6 +453,10 @@ class Supervisor:
                 pairs.append((dsh_home, "labstate/dsh-home.tgz"))
             if keyf.exists():
                 pairs.append((keyf, "labstate/api-key"))
+            for name in ("ssh-pass", "ssh-user", "api-token", "ttyd-pass", "ssh_host_rsa_key"):
+                f = self.sync_dir / name
+                if f.exists():
+                    pairs.append((f, f"labstate/{name}"))
             ttyd_bin = self.sync_dir / "ttyd.bin"
             ttyd_pw = self.sync_dir / "ttyd-pass"
             if ttyd_bin.exists():

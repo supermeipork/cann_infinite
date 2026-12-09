@@ -93,6 +93,28 @@ start_ttyd() {
   alive_port 7681 && log "ttyd(web terminal) up :7681" || log "ttyd 启动失败"
 }
 
+start_sshd() {
+  local py=/opt/venv/bin/python
+  [ -x "$py" ] || py=$(command -v python3)
+  [ -x "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
+  [ -s "$STATE/ssh-pass" ] || return 0
+  pgrep -f "sshd-paramiko" >/dev/null 2>&1 && return 0
+  setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 < /dev/null &
+  sleep 3
+  alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
+}
+
+start_agentapi() {
+  local py=/opt/venv/bin/python
+  [ -x "$py" ] || py=$(command -v python3)
+  [ -x "$HOME/cann_infinite/bin/agent-api.py" ] || return 0
+  [ -s "$STATE/api-token" ] || return 0
+  pgrep -f "agent-api.py" >/dev/null 2>&1 && return 0
+  setsid nohup "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1 < /dev/null &
+  sleep 2
+  alive_port 7788 && log "agent-api up :7788" || log "agent-api 启动失败"
+}
+
 ensure_tunnel() {
   if [ ! -x "$CF_BIN" ] || [ "$(stat -c%s "$CF_BIN" 2>/dev/null || echo 0)" -lt 20000000 ]; then
     mkdir -p "$(dirname "$CF_BIN")"
@@ -137,6 +159,8 @@ watch() {
     fi
     pgrep -f "tunnel --config" >/dev/null 2>&1 || { log "tunnel 不在，拉起"; ensure_tunnel || true; }
     start_ttyd
+    start_sshd
+    start_agentapi
     sleep 10
   done
 }

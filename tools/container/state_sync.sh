@@ -77,6 +77,16 @@ restore() {
     mkdir -p "$HOME_DIR/bin" && cp -f "$STATE/ttyd.bin" "$HOME_DIR/bin/ttyd" && chmod +x "$HOME_DIR/bin/ttyd"
     echo "已恢复 ttyd 二进制"
   fi
+  for f in ssh-pass ssh-user api-token ttyd-pass; do
+    if [ -s "$STATE/$f" ]; then
+      mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/$f" "$HOME_DIR/.dshweb/$f" && chmod 600 "$HOME_DIR/.dshweb/$f"
+      echo "已恢复 $f"
+    fi
+  done
+  if [ -s "$STATE/ssh_host_rsa_key" ]; then
+    mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/ssh_host_rsa_key" "$HOME_DIR/.dshweb/" && chmod 600 "$HOME_DIR/.dshweb/ssh_host_rsa_key"
+    echo "已恢复 ssh host key"
+  fi
   if [ -s "$STATE/api-key" ]; then
     mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/api-key" "$HOME_DIR/.dshweb/api-key" && chmod 600 "$HOME_DIR/.dshweb/api-key"
     echo "已恢复 api-key"
