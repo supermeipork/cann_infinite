@@ -102,18 +102,41 @@ if [ ! -f "$JUDGE_HOME/opp/version.info" ]; then   # 用文件判断，防止半
 fi
 
 # ---------- 1b. 910b ops 算子包（9.1.0，与判题机一致） ----------
+# 关键：不能预先建软链或占位目录。安装器见到同名目录会走"升级/卸载"路径，
+# 而它要找的是 share/info/ops_*/script/opp_uninstall.sh，缺失就报
+# ERR_NO:0x0080 并整体失败（实测踩过）。所以：先清干净，再装，装完校验 7 个子包。
 OPS_RUN=/opt/atomgit/artifacts/cann910b-ops.run
-OPS_MARK="$JUDGE_HOME/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910b/ops_transformer"
-if [ ! -d "$OPS_MARK" ]; then
+KERNEL_DIR="$JUDGE_HOME/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910b"
+OPS_OK=1
+for d in ops_legacy ops_math ops_nn ops_transformer ops_ras ops_cv ops_oam; do
+  [ -d "$KERNEL_DIR/$d" ] && [ ! -L "$KERNEL_DIR/$d" ] || { OPS_OK=0; break; }
+done
+
+if [ "$OPS_OK" != "1" ]; then
   if [ -s "$OPS_RUN" ]; then
-    echo "安装 910b ops（本地缓存）..."
+    echo "安装 910b ops（本地缓存，先清理占位目录）"
+    # 清掉软链/半截目录，避免安装器走卸载分支
+    for d in ops_legacy ops_math ops_nn ops_transformer ops_ras ops_cv ops_oam; do
+      if [ -L "$KERNEL_DIR/$d" ]; then
+        as_root rm -f "$KERNEL_DIR/$d"
+      fi
+    done
     t0=$(date +%s)
     chmod +x "$OPS_RUN"
-    "$OPS_RUN" --install --quiet --install-path="$JUDGE_ROOT" || echo "!! ops 安装失败"
+    "$OPS_RUN" --install --quiet --install-path="$JUDGE_ROOT" 2>&1 | tail -3
     echo "ops install $(( $(date +%s) - t0 ))s"
+    # 校验
+    OPS_CNT=0
+    for d in ops_legacy ops_math ops_nn ops_transformer ops_ras ops_cv ops_oam; do
+      [ -d "$KERNEL_DIR/$d" ] && [ ! -L "$KERNEL_DIR/$d" ] && OPS_CNT=$((OPS_CNT+1))
+    done
+    echo "ops 子包到位: $OPS_CNT/7"
+    [ "$OPS_CNT" -lt 7 ] && echo "!! ops 不完整（见 /opt/atomgit/var/log/ascend_seclog/ascend_ops_910b_install.log）"
   else
     echo "!! 缺少 $OPS_RUN（2.3GB），跳过 ops 安装"
   fi
+else
+  echo "910b ops 已完整，跳过"
 fi
 
 # ---------- 2. 全局默认 ----------

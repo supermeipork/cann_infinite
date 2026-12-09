@@ -96,3 +96,47 @@ RET 0        ← 成功
   `find / -name "libacl_dvpp.so" | head -3` 才能确认。
 - 如果判题机**也没有** DVPP 但 `aclInit` 能过 → 说明它走别的初始化路径，应改为对齐它的环境变量。
 - 如果判题机**有** DVPP → 说明它装的是另一套包（可能是 `nnae`/`nnrt`，OBS 上返回 403，需另行获取）。
+
+## 8. 910b ops 安装的两个坑（实测）
+
+### 坑 1：占位目录/软链会让安装器走卸载分支
+
+我为了省时间先把 9.2.1 的算子目录软链到 9.1.0 下：
+
+```bash
+ln -s /usr/local/Ascend/cann-9.2.1/opp/.../ops_legacy  $KERNEL_DIR/ops_legacy
+```
+
+结果装 `Ascend-cann-910b-ops_9.1.0` 时报：
+
+```
+[OpsLegacy] Existed ops_legacy module version is 9.1.0, the new ... is 9.1.0.
+[OpsLegacy] [ERROR]: ERR_NO:0x0080
+  The file (.../share/info/ops_legacy/script/opp_uninstall.sh) not exists.
+  Please make sure that the ops_legacy module installed in (.../share/info)
+```
+
+安装器见到同名目录 → 认为"已装同版本" → 走**升级/卸载**流程 → 找不到
+`share/info/ops_*/script/opp_uninstall.sh`（软链没有这个）→ 整体失败。
+
+**修法**：安装前必须删掉同名软链/占位目录，让安装器走全新安装路径。
+
+### 坑 2：安装完要校验 7 个子包，不能只看目录存在
+
+```
+应有：ops_legacy ops_math ops_nn ops_transformer ops_ras ops_cv ops_oam
+```
+
+`parity_env.sh` 里改成逐个 `[ -d ] && [ ! -L ]` 校验，少于 7 个就打警告并指向
+`/opt/atomgit/var/log/ascend_seclog/ascend_ops_910b_install.log`。
+
+### 包的正确获取方式
+
+```bash
+curl -H "Referer: https://www.hiascend.com/" \
+  -o /opt/atomgit/artifacts/cann910b-ops.run \
+  https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.1.0/Ascend-cann-910b-ops_9.1.0_linux-aarch64.run
+```
+
+2.3 GB，装到 PVC（`/opt/atomgit/artifacts/`），重启后不用重下。
+安装约 **141 秒**（含 ops-legacy 3.0GB 展开）。
