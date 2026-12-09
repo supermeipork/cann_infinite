@@ -453,6 +453,12 @@ class Supervisor:
                 pairs.append((dsh_home, "labstate/dsh-home.tgz"))
             if keyf.exists():
                 pairs.append((keyf, "labstate/api-key"))
+            ttyd_bin = self.sync_dir / "ttyd.bin"
+            ttyd_pw = self.sync_dir / "ttyd-pass"
+            if ttyd_bin.exists():
+                pairs.append((ttyd_bin, "labstate/ttyd.bin"))
+            if ttyd_pw.exists():
+                pairs.append((ttyd_pw, "labstate/ttyd-pass"))
             pairs += [(pipf, "labstate/pip.txt"), (basef, "labstate/baseline.txt"),
                       (deltaf, "labstate/delta.txt")]   # userdata.tar.gz 必 413，不再尝试
             for local, remote in pairs:

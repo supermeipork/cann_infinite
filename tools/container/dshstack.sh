@@ -82,6 +82,17 @@ start_gate() {
   log "gateway 启动失败"; tail -3 "$GATE_LOG" >> "$LOOP_LOG"
 }
 
+start_ttyd() {
+  local bin="$HOME/bin/ttyd" pwfile="$STATE/ttyd-pass"
+  [ -x "$bin" ] || return 0
+  [ -s "$pwfile" ] || return 0
+  pgrep -f "bin/ttyd -p" >/dev/null 2>&1 && return 0
+  local pw; pw=$(cat "$pwfile")
+  setsid nohup "$bin" -p 7681 -c "atom:$pw" -W bash -l > "$STATE/ttyd.log" 2>&1 < /dev/null &
+  sleep 2
+  alive_port 7681 && log "ttyd(web terminal) up :7681" || log "ttyd 启动失败"
+}
+
 ensure_tunnel() {
   if [ ! -x "$CF_BIN" ] || [ "$(stat -c%s "$CF_BIN" 2>/dev/null || echo 0)" -lt 20000000 ]; then
     mkdir -p "$(dirname "$CF_BIN")"
@@ -125,6 +136,7 @@ watch() {
       fi
     fi
     pgrep -f "tunnel --config" >/dev/null 2>&1 || { log "tunnel 不在，拉起"; ensure_tunnel || true; }
+    start_ttyd
     sleep 10
   done
 }

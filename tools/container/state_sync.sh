@@ -69,6 +69,14 @@ restore_dsh_home() {
 
 restore() {
   restore_dsh_home
+  if [ -s "$STATE/ttyd-pass" ]; then
+    mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/ttyd-pass" "$HOME_DIR/.dshweb/ttyd-pass" && chmod 600 "$HOME_DIR/.dshweb/ttyd-pass"
+    echo "已恢复 ttyd 密码"
+  fi
+  if [ -s "$STATE/ttyd.bin" ]; then
+    mkdir -p "$HOME_DIR/bin" && cp -f "$STATE/ttyd.bin" "$HOME_DIR/bin/ttyd" && chmod +x "$HOME_DIR/bin/ttyd"
+    echo "已恢复 ttyd 二进制"
+  fi
   if [ -s "$STATE/api-key" ]; then
     mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/api-key" "$HOME_DIR/.dshweb/api-key" && chmod 600 "$HOME_DIR/.dshweb/api-key"
     echo "已恢复 api-key"

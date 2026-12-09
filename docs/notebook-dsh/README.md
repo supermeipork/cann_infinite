@@ -25,6 +25,7 @@
 | [`07-evidence.md`](07-evidence.md) | 证据层：原始命令、输出、时间戳 |
 | [`08-runs.md`](08-runs.md) | **每次应用结果落库**：每一次重启/部署的完整时间线 |
 | [`09-optimizations.md`](09-optimizations.md) | **优化记录**：自耗 1.3GB/h → 40MB/h 的全过程 |
+| [`10-remote-shell.md`](10-remote-shell.md) | **远程操控**：Web 终端（SSH-like）/ 为什么不是真 SSH |
 
 ### 数据与日志
 
