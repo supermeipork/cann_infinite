@@ -72,8 +72,8 @@ ssh -p 2222 atom@127.0.0.1
 
 | 项 | 位置（容器内） |
 |---|---|
-| 用户名 | `~/.dshweb/ssh-user`（默认 `atom`） |
-| 密码 | `~/.dshweb/ssh-pass` |
+| 用户名 | `atom` |
+| 密码 | `atom`（`~/.dshweb/ssh-pass`；清空该文件即免密） |
 | host key | `~/.dshweb/ssh_host_rsa_key` |
 
 三者都会随快照恢复（`state_sync.sh restore`）。
@@ -86,7 +86,7 @@ SSH 对 AI 不方便（要交互、要装客户端）。所以另开一个 **JSO
 
 ```bash
 BASE=https://api.zhongmengdong.tech
-TOKEN=<~/.dshweb/api-token>
+# 无鉴权，直接调用
 ```
 
 | 端点 | 方法 | 作用 |
@@ -101,7 +101,6 @@ TOKEN=<~/.dshweb/api-token>
 
 ```bash
 curl -s $BASE/exec \
-  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"cmd":"uname -m; ls ~/work | head"}'
 ```
@@ -145,3 +144,24 @@ requests.post(f"{BASE}/write",
 - `api-token` / `ssh-pass` 存在容器内 `~/.dshweb/`，**不会进 Git 仓库**（仓库是公开的）
 - 密码是 basic/明文口令，靠 HTTPS 与隧道保护；建议用长随机串
 - 终端即容器本体，`rm -rf` 会生效
+
+---
+
+## 五、性能实测（2026-12-09）
+
+| 场景 | 延迟 | 说明 |
+|---|---|---|
+| API 首次调用（新建 TLS） | **1.05 s** | 含 TCP+TLS 握手 |
+| API keep-alive 复用 | **0.45 s** | 推荐：AI 侧用 `requests.Session` |
+| 容器内执行耗时 | **1~2 ms** | 已从 115ms 优化：`bash -c` → `bash -lc` |
+| 并发 10 请求 | 总 1.13 s | 服务端可并发，瓶颈在隧道往返 |
+
+关键优化：
+```python
+# 之前：bash -lc 会加载 login profile，115ms
+# 现在：bash -c 只有 2ms
+subprocess.run(["/bin/bash", "-c", cmd])
+```
+需要 profile 环境时传 `{"cmd": ..., "login": true}`。
+
+网络那 ~450ms 是「中国 → Cloudflare 边缘 → 隧道 → 容器」的固有往返，除非上 Cloudflare Argo Smart Routing（付费）或自建国内中转。

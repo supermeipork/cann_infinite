@@ -32,7 +32,7 @@ start_web() {
   if [ -s "$STATE/wb-key" ]; then export WB_API_KEY="$(cat "$STATE/wb-key")"; fi
   # 每次起 dsh 前先把 ~/.dsh 快照铺回去：凭据 grant 必须和本次实例一致
   # 启动前修一次注册表：会话文件在但 workspace.json 没登记时，UI 会显示"没有会话"
-  if [ -x "$HOME/cann_infinite/bin/dsh-registry-repair.py" ] && [ -d "$HOME/.dsh/sessions" ]; then
+  if [ -f "$HOME/cann_infinite/bin/dsh-registry-repair.py" ] && [ -d "$HOME/.dsh/sessions" ]; then
     /opt/venv/bin/python "$HOME/cann_infinite/bin/dsh-registry-repair.py" >> "$LOOP_LOG" 2>&1 || true
   fi
   # 仅在 ~/.dsh 缺失时铺回快照；已存在就不要覆盖，否则每次重启都会把新配置冲掉
@@ -83,12 +83,10 @@ start_gate() {
 }
 
 start_ttyd() {
-  local bin="$HOME/bin/ttyd" pwfile="$STATE/ttyd-pass"
+  local bin="$HOME/bin/ttyd"
   [ -x "$bin" ] || return 0
-  [ -s "$pwfile" ] || return 0
-  pgrep -f "bin/ttyd -p" >/dev/null 2>&1 && return 0
-  local pw; pw=$(cat "$pwfile")
-  setsid nohup "$bin" -p 7681 -c "atom:$pw" -W bash -l > "$STATE/ttyd.log" 2>&1 < /dev/null &
+  alive_port 7681 && return 0
+  setsid nohup "$bin" -p 7681 -W bash -l > "$STATE/ttyd.log" 2>&1 < /dev/null &
   sleep 2
   alive_port 7681 && log "ttyd(web terminal) up :7681" || log "ttyd 启动失败"
 }
@@ -96,9 +94,8 @@ start_ttyd() {
 start_sshd() {
   local py=/opt/venv/bin/python
   [ -x "$py" ] || py=$(command -v python3)
-  [ -x "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
-  [ -s "$STATE/ssh-pass" ] || return 0
-  pgrep -f "sshd-paramiko" >/dev/null 2>&1 && return 0
+  [ -f "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
+  alive_port 2222 && return 0
   setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 < /dev/null &
   sleep 3
   alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
@@ -107,9 +104,8 @@ start_sshd() {
 start_agentapi() {
   local py=/opt/venv/bin/python
   [ -x "$py" ] || py=$(command -v python3)
-  [ -x "$HOME/cann_infinite/bin/agent-api.py" ] || return 0
-  [ -s "$STATE/api-token" ] || return 0
-  pgrep -f "agent-api.py" >/dev/null 2>&1 && return 0
+  [ -f "$HOME/cann_infinite/bin/agent-api.py" ] || return 0
+  alive_port 7788 && return 0
   setsid nohup "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1 < /dev/null &
   sleep 2
   alive_port 7788 && log "agent-api up :7788" || log "agent-api 启动失败"

@@ -392,6 +392,29 @@ class Supervisor:
         root_url = normalize_base(base)          # access_url 带 /lab，不剥掉会拿到 JupyterLab 的 HTML
         return sess.request(method, f"{root_url}/api/contents/{path}", timeout=120, **kw)
 
+    def _push_files_parallel(self, base: str, items, workers: int = 6) -> None:
+        """并发 PUT（每个线程独立 Session）。实测 188MB/10 片：串行 ~200s → 并发 38s。"""
+        import base64 as b64mod
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(item):
+            local, remote = item
+            try:
+                data = b64mod.b64encode(local.read_bytes()).decode()
+                r = self._container_request("PUT", base, remote,
+                                            json={"type": "file", "format": "base64", "content": data})
+                if r.status_code >= 400:
+                    log.warning("并发 PUT %s -> %s", remote, r.status_code)
+                return r.status_code
+            except Exception as e:  # noqa: BLE001
+                log.warning("并发 PUT %s 异常: %s", remote, e)
+                return 0
+
+        t0 = _now()
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(one, items))
+        log.info("并发上传 %s 个文件，耗时 %.1fs", len(items), _now() - t0)
+
     def _push_file(self, base: str, local, remote: str, k) -> bool:
         """PUT 到 /api/contents；被 WAF 413 时退回到内核写文件。"""
         import base64 as b64mod
@@ -476,8 +499,7 @@ class Supervisor:
             if parts:
                 log.info("上传 dsh 分片 %s 个（共 %.0fMB）", len(parts),
                          sum(p.stat().st_size for p in parts) / 1048576)
-                for p in parts:
-                    self._push_file(base, p, f"labstate/{p.name}", k)
+                self._push_files_parallel(base, [(p, f"labstate/{p.name}") for p in parts], workers=6)
                 k.shell("cat /opt/atomgit/labstate/opt-dsh.part-* > /tmp/opt-dsh.tar.gz && "
                         "tar -C / -xzpf /tmp/opt-dsh.tar.gz && rm -f /tmp/opt-dsh.tar.gz; "
                         "sudo -n ln -sf /usr/local/node-v20.18.0/bin/node /usr/local/bin/node; "
@@ -757,10 +779,7 @@ dsh --version 2>&1 | head -1
         if size >= 20_000_000:
             return
         log.info("cloudflared 缺失/不完整（%s 字节），上传 %s 个分片", size, len(parts))
-        for p in parts:
-            data = b64mod.b64encode(p.read_bytes()).decode()
-            self._container_request("PUT", base, f"labstate/{p.name}",
-                                    json={"type": "file", "format": "base64", "content": data})
+        self._push_files_parallel(base, [(p, f"labstate/{p.name}") for p in parts], workers=2)
         k = KernelExec(base, self.cookies, fresh=True)
         try:
             k.shell(

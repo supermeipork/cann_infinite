@@ -50,13 +50,19 @@ class Server(paramiko.ServerInterface):
         self.password = password
         self.event = threading.Event()
 
+    def check_auth_none(self, username):
+        # 只有服务端没设密码时才放行 none 认证
+        if username == self.user and not self.password:
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
     def check_auth_password(self, username, password):
-        if username == self.user and password == self.password:
+        if username == self.user and (not self.password or password == self.password):
             return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "none,password"
 
     def check_channel_request(self, kind, chanid):
         if kind == "session":
@@ -139,11 +145,7 @@ def handle(client: socket.socket):
         transport = paramiko.Transport(client)
         transport.add_server_key(paramiko.RSAKey(filename=str(HOSTKEY)))
         user = _read(USER_FILE, "atom")
-        password = _read(PASS_FILE)
-        if not password:
-            print("[sshd] 缺少 ~/.dshweb/ssh-pass，拒绝服务", flush=True)
-            transport.close()
-            return
+        password = _read(PASS_FILE)   # 为空表示免密登录
         srv = Server(user, password)
         transport.start_server(server=srv)
         chan = transport.accept(20)

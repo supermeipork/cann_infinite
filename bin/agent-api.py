@@ -10,7 +10,7 @@
 
 设计取舍：
 - 只做四件事（执行/读/写/列目录），够 AI 干活，攻击面小；
-- 用 Bearer token，token 存在 ~/.dshweb/api-token；
+- 不设鉴权（按需）；
 - 命令走 /bin/bash -lc，带超时与输出截断，避免把内存打爆；
 - 不暴露端口到公网，只经 Cloudflare 命名隧道。
 """
@@ -40,13 +40,8 @@ def token() -> str:
 
 class Base(tornado.web.RequestHandler):
     def check_auth(self) -> bool:
-        want = token()
-        got = (self.request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-        if want and got == want:
-            return True
-        self.set_status(401)
-        self.finish({"ok": False, "error": "unauthorized"})
-        return False
+        # 按需求不设鉴权：隧道本身就是唯一入口
+        return True
 
     def body_json(self) -> dict:
         try:
@@ -77,7 +72,9 @@ class Exec(Base):
         timeout = int(d.get("timeout") or DEFAULT_TIMEOUT)
         t0 = time.time()
         try:
-            p = subprocess.run(["/bin/bash", "-lc", cmd], cwd=cwd, capture_output=True,
+            # 默认 bash -c（约 2ms）；需要加载 login profile 时传 login=true（约 115ms）
+            flag = "-lc" if d.get("login") else "-c"
+            p = subprocess.run(["/bin/bash", flag, cmd], cwd=cwd, capture_output=True,
                                timeout=timeout)
             out, err, rc = p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired:
