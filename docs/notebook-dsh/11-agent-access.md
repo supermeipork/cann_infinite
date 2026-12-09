@@ -510,3 +510,31 @@ ssh -R 0.0.0.0:2223:127.0.0.1:2222 atom@<容器可达的跳板>
 ```
 
 这属于进阶用法，需要中转机常开。当前 450ms 的往返是 Cloudflare 边缘的地理距离决定的。
+
+### 10.5 已配置的第二台机器：Orange Pi AI Pro（192.168.1.122）
+
+2026-12-09 已实际配置完成：
+
+| 项 | 值 |
+|---|---|
+| 机器 | `orangepiaipro-20t`（aarch64，Orange Pi AI Pro 20T） |
+| 登录 | `ssh -i ~/.ssh/id_rsa HwHiAiUser@192.168.1.122` |
+| cloudflared | `~/.local/bin/cloudflared`（37,846,263 B，v2026.12.0） |
+| 配置文件 | `~/.ssh/config` 内的 `Host nb` |
+| 实测 | `ssh nb` → `ORANGE_OK / atomgit / aarch64` ✅ |
+| 延迟 | **1.16 s**/条（WSL 是 0.99 s） |
+
+**注意**：Orange Pi 上是较老的 OpenSSH，不支持 `curve25519-sha256`（不带后缀），
+必须写成：
+
+```sshconfig
+KexAlgorithms curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256
+```
+
+否则报：
+```
+Unable to negotiate ... no matching key exchange method found
+```
+
+**传二进制比下载快 100 倍**：Orange Pi 直接下载 cloudflared 只有 ~50KB/s（118s 只下了 6MB / 37MB），
+从 WSL 局域网 `scp` 过去秒级完成。以后装任何大文件都走局域网传。
