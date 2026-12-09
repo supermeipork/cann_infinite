@@ -426,3 +426,87 @@ Host nb
 |---|---|---|
 | 自建国内中转机（`ssh -R` 反连） | 450ms → <50ms，命令 0.1s 级 | 一台服务器 |
 | Cloudflare Argo Smart Routing | -100ms | 付费 |
+
+---
+
+## 十、其他机器（含局域网）如何连
+
+### 10.1 三种路径
+
+| 从哪台机器连 | 方式 | 需要什么 |
+|---|---|---|
+| **本机 WSL**（192.168.141.128） | `Host nb` + ProxyCommand | 已配好 ✅ |
+| **任意能上网的机器**（含 192.168.1.122） | 该机装 cloudflared + 同样配置 | 一个 20~40MB 二进制 |
+| **局域网内、不想装任何东西** | 连本机 relay 的 TCP 端口 | 本机 relay + 端口转发 |
+
+### 10.2 在 192.168.1.122 上直接用（推荐）
+
+```bash
+# 1) 看架构
+uname -m
+#   x86_64  → cloudflared-linux-amd64
+#   aarch64 → cloudflared-linux-arm64
+
+# 2) 装 cloudflared
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/cloudflared \
+  https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+chmod +x ~/.local/bin/cloudflared
+~/.local/bin/cloudflared --version
+
+# 3) 写 ~/.ssh/config（内容与本机一致，只改 ProxyCommand 路径）
+cat >> ~/.ssh/config <<'CFG'
+Host nb
+  HostName ssh.zhongmengdong.tech
+  User atom
+  ProxyCommand /home/<你的用户名>/.local/bin/cloudflared access ssh --hostname %h
+  StrictHostKeyChecking accept-new
+  ServerAliveInterval 30
+  ServerAliveCountMax 3
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h-%p
+  ControlPersist 30m
+  KexAlgorithms curve25519-sha256
+CFG
+
+# 4) 连
+ssh nb        # 密码 atom
+```
+
+> 换机器只需要改 `ProxyCommand` 的路径，其余一行都不用动 —— 因为隧道认的是域名，不认来源 IP。
+
+### 10.3 局域网内零安装（连本机 relay）
+
+本机已开两个 relay（systemd 用户服务，开机自启）：
+
+| 服务 | 监听 | 用途 |
+|---|---|---|
+| `cf-ssh-relay` | 127.0.0.1:22222 | 给 ProxyCommand 用 |
+| `cf-lan-relay` | **0.0.0.0:2222** | 给局域网其他机器直连 |
+
+客户端只需：
+
+```bash
+ssh -p 2222 atom@192.168.141.128     # 密码 atom
+```
+
+如果目标机是 Windows（WSL 端口默认不对外），在 Windows 管理员 PowerShell 里加一条转发：
+
+```powershell
+netsh interface portproxy add v4tov4 listenport=2222 listenaddress=0.0.0.0 `
+  connectport=2222 connectaddress=192.168.141.128
+netsh advfirewall firewall add rule name="wsl-ssh-2222" dir=in action=allow protocol=TCP localport=2222
+```
+
+之后局域网任意机器：`ssh -p 2222 atom@192.168.1.122`
+
+### 10.4 顺带：把 192.168.1.122 当国内中转（延迟可降到 0.1s 级）
+
+如果该机器**有公网 IP**（或能被外网访问），可以让容器主动反连：
+
+```bash
+# 在 192.168.1.122 上
+ssh -R 0.0.0.0:2223:127.0.0.1:2222 atom@<容器可达的跳板>
+```
+
+这属于进阶用法，需要中转机常开。当前 450ms 的往返是 Cloudflare 边缘的地理距离决定的。
