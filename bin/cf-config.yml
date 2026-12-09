@@ -3,4 +3,10 @@ credentials-file: /opt/atomgit/cfstate/d20a87aa-4dc6-4b00-bb90-66ad0369425a.json
 ingress:
   - hostname: dsh.zhongmengdong.tech
     service: http://127.0.0.1:3090
+  - hostname: nb.zhongmengdong.tech
+    service: http://127.0.0.1:7681
+  - hostname: api.zhongmengdong.tech
+    service: http://127.0.0.1:7788
+  - hostname: ssh.zhongmengdong.tech
+    service: tcp://127.0.0.1:2222
   - service: http_status:404

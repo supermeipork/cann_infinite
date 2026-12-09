@@ -22,9 +22,12 @@ CF_BIN="$HOME/tunnel/cloudflared"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOOP_LOG"; }
 alive_port() {
-  # curl 比 /dev/tcp 稳：只要能建立 HTTP 连接（哪怕 401）就算活着
-  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1/" 2>/dev/null && return 0
-  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+  # 统一用 python socket：HTTP 服务会返回非空 body 干扰，SSH 端口根本不回 HTTP
+  /opt/venv/bin/python - "$1" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.socket(); s.settimeout(1.5)
+sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+PY
 }
 
 start_web() {
@@ -86,9 +89,16 @@ start_ttyd() {
   local bin="$HOME/bin/ttyd"
   [ -x "$bin" ] || return 0
   alive_port 7681 && return 0
-  setsid nohup "$bin" -p 7681 -W bash -l > "$STATE/ttyd.log" 2>&1 < /dev/null &
+  (cd "$HOME" && setsid nohup "$bin" -p 7681 -W bash > "$STATE/ttyd.log" 2>&1 &)
   sleep 2
   alive_port 7681 && log "ttyd(web terminal) up :7681" || log "ttyd 启动失败"
+}
+
+ensure_paramiko() {
+  /opt/venv/bin/python -c "import paramiko" 2>/dev/null && return 0
+  log "安装 paramiko ..."
+  sudo -n /opt/venv/bin/pip install -q --no-warn-script-location paramiko 2>&1 | tail -1
+  /opt/venv/bin/python -c "import paramiko" 2>/dev/null && log "paramiko ok" || log "paramiko 安装失败"
 }
 
 start_sshd() {
@@ -96,7 +106,8 @@ start_sshd() {
   [ -x "$py" ] || py=$(command -v python3)
   [ -f "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
   alive_port 2222 && return 0
-  setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 < /dev/null &
+  ensure_paramiko
+  (setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 &)
   sleep 3
   alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
 }
@@ -106,7 +117,7 @@ start_agentapi() {
   [ -x "$py" ] || py=$(command -v python3)
   [ -f "$HOME/cann_infinite/bin/agent-api.py" ] || return 0
   alive_port 7788 && return 0
-  setsid nohup "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1 < /dev/null &
+  (setsid nohup "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1 &)
   sleep 2
   alive_port 7788 && log "agent-api up :7788" || log "agent-api 启动失败"
 }
