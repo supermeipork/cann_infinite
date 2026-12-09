@@ -51,6 +51,7 @@ class Server(paramiko.ServerInterface):
         self.user = user
         self.password = password
         self.event = threading.Event()
+        self.channels: dict[int, dict] = {}   # chanid -> {command, pty, event}
 
     def check_auth_none(self, username):
         # 只有服务端没设密码时才放行 none 认证
@@ -68,21 +69,29 @@ class Server(paramiko.ServerInterface):
 
     def check_channel_request(self, kind, chanid):
         if kind == "session":
+            self.channels[chanid] = {"command": None, "pty": False,
+                                     "event": threading.Event()}
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_pty_request(self, channel, term, width, height, pixelwidth,
                                   pixelheight, modes):
-        self.pty_requested = True
+        st = self.channels.get(channel.get_id())
+        if st is not None:
+            st["pty"] = True
         return True
 
     def check_channel_shell_request(self, channel):
-        self.event.set()
+        st = self.channels.get(channel.get_id())
+        if st is not None:
+            st["event"].set()
         return True
 
     def check_channel_exec_request(self, channel, command):
-        self.command = command.decode("utf-8", "replace")
-        self.event.set()
+        st = self.channels.get(channel.get_id())
+        if st is not None:
+            st["command"] = command.decode("utf-8", "replace")
+            st["event"].set()
         return True
 
 
@@ -189,14 +198,23 @@ def handle(client: socket.socket):
         password = _read(PASS_FILE)   # 为空表示免密登录
         srv = Server(user, password)
         transport.start_server(server=srv)
-        chan = transport.accept(20)
-        if chan is None:
-            return
-        srv.event.wait(20)
-        if getattr(srv, "command", None):
-            _run_exec(chan, srv.command, use_pty=getattr(srv, "pty_requested", False))
-        else:
-            _pump_shell(chan)
+        # 一个 transport 上可以有多个 session channel（客户端复用连接时）
+        while transport.is_active():
+            chan = transport.accept(1)
+            if chan is None:
+                continue
+            st = srv.channels.get(chan.get_id()) or {}
+            ev = st.get("event")
+            if ev is None or not ev.wait(10):
+                chan.close()
+                continue
+            cmd = st.get("command")
+            use_pty = bool(st.get("pty"))
+            threading.Thread(
+                target=(lambda c=chan, k=cmd, p=use_pty: _run_exec(c, k, use_pty=p)) if cmd
+                else (lambda c=chan: _pump_shell(c)),
+                daemon=True,
+            ).start()
     except Exception as e:  # noqa: BLE001
         print(f"[sshd] conn error: {e}", flush=True)
     finally:
