@@ -17,10 +17,17 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
+import pty
+import select
+import signal
 import subprocess
+import termios
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import tornado.ioloop
@@ -151,11 +158,127 @@ class List(Base):
         self.finish({"ok": True, "path": str(p), "entries": ents})
 
 
+# ---------------------------------------------------------------- 有状态会话
+SESSIONS: dict[str, dict] = {}
+_SLOCK = threading.Lock()
+
+
+def _new_session(cwd: str) -> dict:
+    master, slave = pty.openpty()
+    def _setup():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    p = subprocess.Popen(["/bin/bash", "-l"], cwd=cwd,
+                         stdin=slave, stdout=slave, stderr=slave,
+                         preexec_fn=_setup, close_fds=True,
+                         env={**os.environ, "TERM": "xterm-256color"})
+    os.close(slave)
+    st = {"master": master, "pid": p.pid, "buf": "", "lock": threading.Lock(), "cwd": cwd}
+
+    def _reader():
+        while True:
+            try:
+                r, _, _ = select.select([master], [], [], 1.0)
+                if r:
+                    d = os.read(master, 65536)
+                    if not d:
+                        break
+                    with st["lock"]:
+                        st["buf"] += d.decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                break
+
+    threading.Thread(target=_reader, daemon=True).start()
+    return st
+
+
+class SessionNew(Base):
+    def post(self):
+        if not self.check_auth():
+            return
+        d = self.body_json()
+        sid = uuid.uuid4().hex[:12]
+        with _SLOCK:
+            SESSIONS[sid] = _new_session(os.path.expanduser(d.get("cwd") or str(Path.home())))
+        time.sleep(0.6)   # 等 bash 出第一个提示符
+        self.finish({"ok": True, "session_id": sid, "hint": "POST /session/<id>/send {input}"})
+
+
+class SessionSend(Base):
+    def post(self, sid: str):
+        if not self.check_auth():
+            return
+        st = SESSIONS.get(sid)
+        if not st:
+            self.set_status(404)
+            self.finish({"ok": False, "error": "no such session"})
+            return
+        d = self.body_json()
+        text = d.get("input") or ""
+        quiet = float(d.get("quiet") or 0.35)
+        max_wait = float(d.get("max_wait") or 60)
+        with st["lock"]:
+            st["buf"] = ""
+        try:
+            os.write(st["master"], (text if text.endswith("\n") else text + "\n").encode())
+        except Exception as e:  # noqa: BLE001
+            self.set_status(500)
+            self.finish({"ok": False, "error": str(e)})
+            return
+        # 等到「安静 quiet 秒」或超时，返回这一轮的增量输出
+        t0 = time.time()
+        last_len = 0
+        last_change = time.time()
+        while time.time() - t0 < max_wait:
+            time.sleep(0.05)
+            with st["lock"]:
+                cur = len(st["buf"])
+            if cur != last_len:
+                last_len = cur
+                last_change = time.time()
+            elif time.time() - last_change >= quiet and cur > 0:
+                break
+        with st["lock"]:
+            out = st["buf"]
+        self.finish({"ok": True, "output": out, "ms": int((time.time() - t0) * 1000)})
+
+
+class SessionClose(Base):
+    def delete(self, sid: str):
+        if not self.check_auth():
+            return
+        st = SESSIONS.pop(sid, None)
+        if not st:
+            self.set_status(404)
+            self.finish({"ok": False, "error": "no such session"})
+            return
+        try:
+            os.killpg(os.getpgid(st["pid"]), signal.SIGHUP)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            os.close(st["master"])
+        except Exception:  # noqa: BLE001
+            pass
+        self.finish({"ok": True, "closed": sid})
+
+
+class SessionList(Base):
+    def get(self):
+        if not self.check_auth():
+            return
+        self.finish({"ok": True, "sessions": [{"id": k, "pid": v["pid"]} for k, v in SESSIONS.items()]})
+
+
 def main():
     port = int(os.environ.get("AGENT_API_PORT", "7788"))
     app = tornado.web.Application([
         (r"/health", Health), (r"/exec", Exec), (r"/write", Write),
         (r"/read", Read), (r"/list", List),
+        (r"/session", SessionNew), (r"/session/new", SessionNew),
+        (r"/sessions", SessionList),
+        (r"/session/(\w+)/send", SessionSend),
+        (r"/session/(\w+)", SessionClose),
     ])
     app.listen(port, address="0.0.0.0")
     print(f"[agent-api] listening 0.0.0.0:{port}", flush=True)

@@ -206,3 +206,67 @@ subprocess.run(["/bin/bash", "-c", cmd])
 | 把多条命令合成一条 `bash -c 'a; b; c'` | N 次往返 → 1 次 | 需自己拼命令 |
 | Cloudflare Argo Smart Routing | 边缘选路优化 | 付费 |
 | 自建国内中转机 | 隧道往返从 450ms 降到 <50ms | 需一台服务器 |
+
+---
+
+## 七、HTTP 的边界与「有状态会话」
+
+### 先说结论：无状态 `/exec` 覆盖 AI 的绝大部分需求
+
+实测（2026-12-09）：
+
+| 能力 | `/exec` | 说明 |
+|---|---|---|
+| 跑任意 shell 命令 | ✅ | `bash -c` |
+| 长命令（分钟级） | ✅ | `timeout` 参数 |
+| 后台进程 | ✅ | `setsid nohup ... &` 后查 `pgrep` |
+| 多行脚本 / heredoc | ✅ | 直接写进 cmd |
+| 读写文件 | ✅ | `/read` `/write` |
+| **cd / export 保持** | ❌ | 每次都是新 shell |
+| **交互式程序**（REPL、需要逐行喂输入） | ❌ | 没有 PTY |
+
+前 5 项覆盖 AI 90%+ 的活：读代码、改代码、编译、跑测试、git、grep。
+
+### 补上剩下的 10%：`/session` 有状态会话
+
+用 PTY 维持一个长驻 bash，通过 HTTP 逐条发送命令：
+
+```bash
+SID=$(curl -s -X POST $BASE/session -d '{}' | jq -r .session_id)
+
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"cd /tmp"}'
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"pwd"}'        # → /tmp
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"export FOO=bar"}'
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"echo $FOO"}'  # → bar
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"python3"}'    # 进 REPL
+curl -s -X POST $BASE/session/$SID/send -d '{"input":"print(6*7)"}' # → 42
+curl -s -X DELETE $BASE/session/$SID
+```
+
+实测输出：
+
+```
+cd /tmp && pwd      → /tmp
+pwd                 → /tmp          ← 状态保持
+export FOO=bar
+echo $FOO           → bar           ← 状态保持
+python3             → REPL 提示符
+print(6*7)          → 42            ← 交互式可用
+```
+
+延迟：**0.85 ~ 1.2 s/条**（含 0.35s 静默判定的等待）。
+
+### 三种方式的选择
+
+| 需求 | 用哪个 | 延迟 |
+|---|---|---|
+| 一次性命令、批处理 | `/exec` | 0.52 s |
+| 需要 cd/变量保持、REPL、需要 PTY 的程序 | `/session` | ~0.9 s |
+| 人肉交互、vim/top | SSH 或 Web 终端 | ~0.98 s |
+
+### 实现要点
+
+- 每个会话是独立 `bash -l` + `pty.openpty()`，`setsid` + `TIOCSCTTY` 保证 `tty` 可用
+- 后台线程持续读 master fd，追加到缓冲
+- `/send` 写入后**等「静默 0.35 秒」**判定命令结束，返回这一轮的增量输出
+- 会话用 `session_id` 索引，`DELETE` 时 `killpg(SIGHUP)` 回收
