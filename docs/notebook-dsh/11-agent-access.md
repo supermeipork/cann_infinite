@@ -342,3 +342,87 @@ Host nb
 | Cloudflare Argo Smart Routing | 边缘选路优化（约 -100ms） | 付费 |
 | 自建国内中转机 | 450ms → <50ms（握手 0.3s，命令 0.1s） | 一台服务器 |
 | 直接在内网跑 | 无隧道 | 需公网 IP |
+
+---
+
+## 九、SSH 提速与稳定化（最终形态）
+
+### 9.1 三个层次的加速
+
+| 层次 | 手段 | 效果 |
+|---|---|---|
+| **握手** | 排除后量子 KEX、ed25519 host key | 3.6s → 2.8s |
+| **连接** | `ControlMaster`（复用） | **4.3s → 0.97s/条** |
+| **并发** | 同一连接多 channel（多线程） | **10 条 1.5s（串行 9.7s）** |
+
+实测（经 ControlMaster）：
+
+```
+单条            0.97 s
+并发 10 个      1.25 s
+同一连接 50 channel 3.35 s
+```
+
+**结论：SSH 的延迟 = 往返次数 × 450ms。**
+- 串行 N 条 = N × 0.97s
+- **并发 N 条 ≈ 1.5s（往返被并行化）**
+
+### 9.2 服务端已做的稳定化
+
+| 项 | 值 | 作用 |
+|---|---|---|
+| `transport.set_keepalive(15)` | 15 s | 隧道抖动时不至于被判死 |
+| `TCP_NODELAY` | 开 | 关掉 Nagle，交互式小包不攒 |
+| ed25519 host key | 387 B | 签名快、体积小、客户端不告警 |
+| 多 channel 支持 | 每 channel 独立线程 | 并发、ControlMaster 复用都能用 |
+| 密码空 = 免密 | `check_auth_none` | 可选 |
+
+### 9.3 客户端（WSL）已做的稳定化
+
+relay 从"手动 nohup"改成 **systemd 用户服务**：
+
+```ini
+~/.config/systemd/user/cf-ssh-relay.service
+[Service]
+ExecStart=/home/meipo/.local/bin/cloudflared access tcp   --hostname ssh.zhongmengdong.tech --url 127.0.0.1:22222
+Restart=always
+RestartSec=3
+```
+
+好处：
+- 开机自启（`enable`）
+- 进程挂了 3 秒自动重启
+- 不用再手动 `nohup`
+
+### 9.4 完整的 ssh 配置（已写入 ~/.ssh/config）
+
+```sshconfig
+Host nb
+  HostName ssh.zhongmengdong.tech
+  User atom
+  ProxyCommand /home/meipo/.local/bin/cloudflared access ssh --hostname %h
+  StrictHostKeyChecking accept-new
+  ServerAliveInterval 30
+  ServerAliveCountMax 3
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h-%p
+  ControlPersist 30m
+  KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
+```
+
+### 9.5 用法建议（按延迟排序）
+
+| 用法 | 耗时 |
+|---|---|
+| `ssh nb 'cmd1; cmd2; ... cmd20'`（一次往返） | **0.97 s 总计** |
+| 并发：`for i in ...; do ssh nb ... & done; wait` | **1.25 s 总计** |
+| 串行 20 条 | 19.4 s |
+
+> 12 字口诀：**要么合并，要么并发，别串行。**
+
+### 9.6 还能更快的只有物理路径
+
+| 手段 | 预期 | 代价 |
+|---|---|---|
+| 自建国内中转机（`ssh -R` 反连） | 450ms → <50ms，命令 0.1s 级 | 一台服务器 |
+| Cloudflare Argo Smart Routing | -100ms | 付费 |

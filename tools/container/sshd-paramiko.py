@@ -192,6 +192,11 @@ def _run_exec(chan: paramiko.Channel, command: str, use_pty: bool = False):
 def handle(client: socket.socket):
     transport = None
     try:
+        # 降低小包延迟（Nagle 会攒包，交互式场景明显）
+        try:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:  # noqa: BLE001
+            pass
         transport = paramiko.Transport(client)
         # 关键：paramiko 默认首选 mlkem768x25519（后量子），纯 Python 实现要 ~2.2s；
         # 换成 curve25519-sha256 后握手降到亚秒级。
@@ -213,6 +218,8 @@ def handle(client: socket.socket):
             transport.close()
             return
         transport.add_server_key(hk)
+        # 稳定性：每 15s 发 keepalive，隧道抖动时不至于被判死
+        transport.set_keepalive(15)
         user = _read(USER_FILE, "atom")
         password = _read(PASS_FILE)   # 为空表示免密登录
         srv = Server(user, password)
