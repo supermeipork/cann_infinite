@@ -105,3 +105,53 @@ ingress:
 - 之后只需 `tunnel --config … run`，域名永久不变
 
 隧道是**出站连接**，容器没有公网 IP 也能用；Cloudflare 边缘负责 TLS 与解析。
+
+---
+
+## 7. CANN 910b ops 算子包（9.1.0）的持久化
+
+判题机用的是 `Ascend-cann-toolkit_9.1.0` + `Ascend-cann-910b-ops_9.1.0` 两件套。
+toolkit 早就在 bootstrap 里装了，**ops 是后补的**，它的持久化要点：
+
+| 项 | 说明 |
+|---|---|
+| 包名 | `Ascend-cann-910b-ops_9.1.0_linux-aarch64.run`（2.38 GB，注意是 `910b-ops` 不是 `kernels`） |
+| 下载 | 华为 OBS，**必须带 `Referer: https://www.hiascend.com/`**，否则 403 |
+| 安装 | `./cann910b-ops.run --install --quiet --install-path=/home/developer/Ascend`，约 1m57s |
+| 内部子包 | ops-legacy / ops-cv / ops-transformer / ops-ras |
+| 落盘位置 | `cann-9.1.0/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910b/ops_*`（opp 共 5.4 GB） |
+
+### 为什么 2 小时重启会丢
+
+```
+/home/developer  →  overlay（容器层）      ← 重启即失
+/opt/atomgit     →  PVC（数据盘，19T）    ← 持久
+```
+
+安装目录在 `/home/developer/Ascend`，属于 **overlay**，容器重建就没了。
+
+### 已做的持久化
+
+1. **把 run 包放上 PVC**：`/opt/atomgit/artifacts/cann910b-ops.run`（2.3 GB）
+2. **bootstrap 增加安装步骤**（`container/parity_env.sh`）：
+
+```bash
+OPS_RUN=/opt/atomgit/artifacts/cann910b-ops.run
+OPS_MARK="$JUDGE_HOME/opp/.../kernel/ascend910b/ops_transformer"
+if [ ! -d "$OPS_MARK" ]; then
+  "$OPS_RUN" --install --quiet --install-path="$JUDGE_ROOT"
+fi
+```
+
+用**目录存在性**做幂等标记（不是文件大小/时间），装过就跳过。
+
+### 重启后会发生什么
+
+```
+容器重建 → /home/developer 清空
+  → bootstrap 装 toolkit（150s，走华为 OBS 下载）
+  → bootstrap 装 ops（约 120s，走 PVC 本地文件，无网络依赖）
+  → 两者都完成后 CANN 才与判题机一致
+```
+
+总耗时从原来的 ~150s 增加到 **约 270s**（多 2 分钟），但**不需要人工介入**。

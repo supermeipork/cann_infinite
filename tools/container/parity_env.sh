@@ -101,6 +101,21 @@ if [ ! -f "$JUDGE_HOME/opp/version.info" ]; then   # 用文件判断，防止半
   echo "install $(( $(date +%s) - t0 ))s -> $JUDGE_HOME"
 fi
 
+# ---------- 1b. 910b ops 算子包（9.1.0，与判题机一致） ----------
+OPS_RUN=/opt/atomgit/artifacts/cann910b-ops.run
+OPS_MARK="$JUDGE_HOME/opp/built-in/op_impl/ai_core/tbe/kernel/ascend910b/ops_transformer"
+if [ ! -d "$OPS_MARK" ]; then
+  if [ -s "$OPS_RUN" ]; then
+    echo "安装 910b ops（本地缓存）..."
+    t0=$(date +%s)
+    chmod +x "$OPS_RUN"
+    "$OPS_RUN" --install --quiet --install-path="$JUDGE_ROOT" || echo "!! ops 安装失败"
+    echo "ops install $(( $(date +%s) - t0 ))s"
+  else
+    echo "!! 缺少 $OPS_RUN（2.3GB），跳过 ops 安装"
+  fi
+fi
+
 # ---------- 2. 全局默认 ----------
 ENV_BODY="# 判题机同款 CANN 环境（parity_env.sh 生成）
 unset ASCEND_HOME_PATH ASCEND_OPP_PATH ASCEND_AICPU_PATH ASCEND_TOOLKIT_HOME ASCEND_CANN_PACKAGE_PATH 2>/dev/null
