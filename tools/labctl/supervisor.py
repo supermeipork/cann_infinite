@@ -737,10 +737,24 @@ class Supervisor:
                             home = self.sync_dir / "dsh-home.tgz"
                             if home.exists():
                                 self._push_file(base, home, "labstate/dsh-home.tgz", k)
-                            for name in ("ssh-pass", "ssh-user", "ssh_host_rsa_key"):
+                            for name in ("ssh-pass", "ssh-user", "ssh_host_ed25519_key"):
                                 f = self.sync_dir / name
                                 if f.exists():
                                     self._push_file(base, f, f"labstate/{name}", k)
+                            # sshd 运行时（OpenSSH 二进制+依赖），3MB。容器 overlay 每次清空，必须带
+                            rt = self.sync_dir / "sshd_rt.tgz"
+                            if rt.exists():
+                                self._push_file(base, rt, "labstate/sshd_rt.tgz", k)
+                                log.info("SSH_ONLY: sshd 运行时已推 %.1fMB", rt.stat().st_size / 1048576)
+                            # Cloudflare 凭据（cert.pem / tunnel json / config），/opt/atomgit 清空后必推
+                            for name, local in (
+                                ("cert.pem", None),
+                                ("cf-config.yml", self.root / "cann_infinite_repo" / "bin" / "cf-config.yml"),
+                                ("d20a87aa-4dc6-4b00-bb90-66ad0369425a.json", None),
+                            ):
+                                src = local or (self.sync_dir / name)
+                                if src.exists():
+                                    self._push_file(base, src, f"cfstate/{name}", k)
                             log.info("SSH_ONLY 推送完成 %.1fs", _now() - t0)
 
                             # 2) 解压仓库 + 交给 dshstack 起真 sshd（内部会处理运行时/密码/hostkey）

@@ -130,7 +130,7 @@ ensure_paramiko() {
 
 start_sshd() {
   # 用系统 OpenSSH（paramiko 版在高压下会丢 listen socket，实测修了 10 次仍不稳）
-  local rt="$HOME/sshd_rt/sshd_rt.tgz"
+  local rt="$HOME/labstate/sshd_rt.tgz"
   local cfg="$HOME/.dshweb/sshd_config"
 
   # 1) 运行时：PVC 上有打包就直接解压（省 apt，重启 ~3s）
