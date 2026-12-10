@@ -710,6 +710,9 @@ class Supervisor:
                             k.close()
                     except Exception as e:  # noqa: BLE001
                         log.warning("SSH_ONLY 快路径失败: %s", e)
+                    # SSH_ONLY 也要采集工作区（sync 分支在 tick 里，这里只标记允许采集）
+                    if self._restored_at == 0:
+                        self._restored_at = _now()
                     return
                 try:
                     self._ensure_cloudflared(base)

@@ -282,3 +282,97 @@ env:
 - `https://nb.zhongmengdong.tech/`（Web 终端）
 
 **只有 `ssh nb` 可用。**
+
+---
+
+## 11. 工作区同步：AI 会不会自己发现
+
+### 11.1 结论
+
+**不会「自己发现」——但会按固定周期「盲采」。**
+
+守护进程不做「变更检测 / 文件监听」，它只是**每 120 秒无条件打一次包**：
+
+```bash
+tar -czf workspace.tgz fiftyevaluation test_fjnu test_persubmit ...
+```
+
+所以：
+
+| 问题 | 答案 |
+|---|---|
+| AI 知道你改了哪个文件吗 | ❌ 不知道 |
+| 改动会不会被同步 | ✅ 会，只要在下一个 120s 周期前完成 |
+| 同步是「增量」还是「全量」 | **全量重打**（24MB 每次都重压）|
+| 会不会漏 | 不会漏，但**最坏丢 2 分钟** |
+
+### 11.2 实测验证
+
+在容器里写一个测试文件：
+
+```bash
+$ echo 'SYNC_TEST_xxx' > /opt/atomgit/fiftyevaluation/sync_test.txt
+```
+
+触发采集后从 contents API 取回 `workspace.tgz`：
+
+```
+新包大小: 23601 KB
+含 sync_test.txt: True      ← 刚写的文件在包里
+文件数: 526
+```
+
+**确认：改动确实会被采集。**
+
+### 11.3 触发时机
+
+```python
+ready_for_sync = (
+    实例状态 == 1（open）
+    and 已恢复过（_restored_at > 0）
+    and 距恢复 > 60 秒
+)
+if sync_enabled and ready_for_sync and now - last_sync > 120:
+    采集
+```
+
+三个条件缺一不可：
+
+1. **实例必须 open** —— 回收中不采
+2. **必须恢复过** —— 防止空状态覆盖好快照
+3. **恢复后 60 秒** —— 让 dsh/文件系统稳定
+
+### 11.4 为什么不做「变更检测」
+
+| 方案 | 问题 |
+|---|---|
+| inotify 监听 | 容器里监听 `~/fiftyevaluation`，会触发大量事件；且 tar 打包时文件可能正被写 |
+| git diff 比对 | 要求工作区是 git 仓库，不是所有项目都是 |
+| 文件 mtime 扫描 | 仍要遍历 66MB 目录，成本不低于打包 |
+| **定期全量打包（当前）** | 简单、可靠、24MB 在 1MB/s 上约 24 秒 |
+
+**取舍**：用「最坏丢 2 分钟」换「实现简单 + 不会漏」。
+
+### 11.5 想更实时怎么办
+
+| 做法 | 延迟 | 代价 |
+|---|---|---|
+| `sync.interval: 60` | 最坏 1 分钟 | 流量翻倍（24MB → 48MB/分钟）|
+| **重要改动主动提交 Git** | 0 | 最可靠，且可回溯 |
+| `sync.interval: 30` | 最坏 30 秒 | 流量 4 倍，contents API 会开始吃力 |
+
+### 11.6 重要提醒：恢复是「覆盖」
+
+```
+新实例启动 → tar -xzf workspace.tgz → 覆盖同名文件
+```
+
+**如果你在新实例里改了几分钟，而快照里还是旧版本 —— 会被覆盖。**
+
+两个规避方式：
+
+1. 改完立刻 `git commit`（最稳）
+2. 或改完立刻手动触发一次采集：
+   ```bash
+   ssh nb 'bash /opt/atomgit/labstate/state_sync.sh collect'
+   ```
