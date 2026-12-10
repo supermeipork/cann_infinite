@@ -711,6 +711,13 @@ class Supervisor:
                         finally:
                             k0.close()
                     except Exception as e:  # noqa: BLE001
+                        # kernel 未就绪（502/超时）是启动初期的常态，等下一轮再试
+                        msg = str(e)
+                        if "502" in msg or "Bad Gateway" in msg or "timeout" in msg.lower():
+                            log.info("SSH_ONLY kernel 尚未就绪，等待下一轮: %s", msg[:60])
+                            if self._restored_at == 0:
+                                self._restored_at = _now()
+                            return
                         log.warning("SSH_ONLY 健康检查异常: %s", e)
 
                     # 1) 只推 home 快照（含 ssh-pass/ssh-user），不推 dsh 分片
