@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import termios
+import time
 import threading
 from pathlib import Path
 
@@ -118,7 +119,10 @@ def _pump_shell(chan: paramiko.Channel):
                     break
                 if not data:
                     break
-                chan.sendall(data)
+                try:
+                    chan.sendall(data)
+                except (BrokenPipeError, OSError):
+                    break
             if chan in r:
                 if chan.recv_ready():
                     d = chan.recv(4096)
@@ -197,7 +201,11 @@ def handle(client: socket.socket):
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:  # noqa: BLE001
             pass
-        transport = paramiko.Transport(client)
+        # banner_timeout 放宽到 60s，避免隧道延迟导致握手超时
+        transport = paramiko.Transport(client, default_window_size=2*1024*1024,
+                                       default_max_packet_size=32768)
+        transport.banner_timeout = 60
+        transport.auth_timeout = 60
         # 关键：paramiko 默认首选 mlkem768x25519（后量子），纯 Python 实现要 ~2.2s；
         # 换成 curve25519-sha256 后握手降到亚秒级。
         try:
@@ -222,11 +230,24 @@ def handle(client: socket.socket):
         transport.set_keepalive(15)
         user = _read(USER_FILE, "atom")
         password = _read(PASS_FILE)   # 为空表示免密登录
+        print(f"[sshd] auth 模式: {'免密' if not password else '密码'} user={user}", flush=True)
         srv = Server(user, password)
-        transport.start_server(server=srv)
+        try:
+            transport.start_server(server=srv)
+        except Exception as e:  # noqa: BLE001
+            print(f"[sshd] start_server 失败: {type(e).__name__}", flush=True)
+            try: transport.close()
+            except Exception: pass
+            try: client.close()
+            except Exception: pass
+            return
         # 一个 transport 上可以有多个 session channel（客户端复用连接时）
-        while transport.is_active():
-            chan = transport.accept(1)
+        # 注意：transport.is_active() 在客户端断开后才变 False；
+        # 这里加总超时，避免线程永久挂住（之前 3 个线程卡死的情况）
+        import time as _t
+        deadline = _t.time() + 3600
+        while transport.is_active() and _t.time() < deadline:
+            chan = transport.accept(1.0)
             if chan is None:
                 continue
             st = srv.channels.get(chan.get_id()) or {}
@@ -241,12 +262,18 @@ def handle(client: socket.socket):
                 else (lambda c=chan: _pump_shell(c)),
                 daemon=True,
             ).start()
+    except (BrokenPipeError, ConnectionResetError, OSError) as e:
+        print(f"[sshd] conn closed: {type(e).__name__}", flush=True)
     except Exception as e:  # noqa: BLE001
-        print(f"[sshd] conn error: {e}", flush=True)
+        print(f"[sshd] conn error: {type(e).__name__}: {e}", flush=True)
     finally:
         try:
             if transport:
                 transport.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.shutdown(socket.SHUT_RDWR)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -290,18 +317,55 @@ def load_hostkey():
 
 
 def main():
+    # 关键：SSH 客户端断开时写 socket 会触发 SIGPIPE，默认行为是杀进程。
+    # 忽略它，改由 Python 抛 BrokenPipeError 由 handle() 捕获。
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    except Exception:  # noqa: BLE001
+        pass
     ensure_hostkey()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("0.0.0.0", PORT))
     sock.listen(50)
     print(f"[sshd] listening 0.0.0.0:{PORT}", flush=True)
+    print(f"[sshd] ready, pid={os.getpid()}", flush=True)
+
+    # watch 线程：每 5s 检查监听是否还在；不在就自重启
+    def _watch():
+        while True:
+            time.sleep(5)
+            try:
+                t = socket.create_connection(("127.0.0.1", PORT), timeout=2)
+                t.close()
+            except Exception:  # noqa: BLE001
+                print(f"[sshd] 监听丢失，退出由父进程重启", flush=True)
+                os._exit(1)   # 交给看门狗/守护进程重启
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+    # 心跳：确认进程本身活着（而不是卡死）
+    def _beat():
+        while True:
+            time.sleep(30)
+            print(f"[sshd] alive pid={os.getpid()}", flush=True)
+
+    threading.Thread(target=_beat, daemon=True).start()
+
     while True:
         try:
             client, addr = sock.accept()
         except Exception:  # noqa: BLE001
+            time.sleep(0.1)
             continue
-        threading.Thread(target=handle, args=(client,), daemon=True).start()
+        def _safe(c=client):
+            try:
+                handle(c)
+            except BaseException as e:  # noqa: BLE001
+                print(f"[sshd] handle 崩溃: {type(e).__name__}: {e}", flush=True)
+                try: c.close()
+                except Exception: pass
+        threading.Thread(target=_safe, daemon=True).start()
 
 
 if __name__ == "__main__":
