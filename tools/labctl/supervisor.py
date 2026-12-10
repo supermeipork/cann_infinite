@@ -675,6 +675,30 @@ class Supervisor:
                     # 快路径：最小集合 —— slim 包 + dsh-home(ssh-pass) + paramiko + sshd
                     # 跳过：187MB dsh 依赖、cloudflared 分片、cf 凭据、CANN
                     t0 = _now()
+                    # 0) 先做健康检查：三层全过就跳过本次自愈（不无条件重启！）
+                    try:
+                        k0 = KernelExec(base, self.cookies, fresh=True)
+                        try:
+                            _rc, _out = k0.shell(
+                                "P=$(pgrep -c -f '[s]shd -f' 2>/dev/null || echo 0); "
+                                "L=$(awk 'NR>1 && $2 ~ /:08AE$/ && $4==\"0A\"' /proc/net/tcp 2>/dev/null | wc -l); "
+                                "B=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2222; head -c 20 <&3' 2>/dev/null | grep -c SSH-); "
+                                "T=$(pgrep -c -f '[t]unnel --config' 2>/dev/null || echo 0); "
+                                "echo \"proc=$P listen=$L banner=$B tunnel=$T\"",
+                                timeout=40)
+                            line = (_out or "").strip()
+                            log.info("SSH_ONLY 健康: %s", line)
+                            if "listen=0" not in line and "banner=0" not in line and "tunnel=0" not in line:
+                                log.info("SSH_ONLY 全部健康，跳过自愈")
+                                if self._restored_at == 0:
+                                    self._restored_at = _now()
+                                return
+                            log.warning("SSH_ONLY 不健康，执行修复: %s", line)
+                        finally:
+                            k0.close()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("SSH_ONLY 健康检查异常: %s", e)
+
                     # 1) 只推 home 快照（含 ssh-pass/ssh-user），不推 dsh 分片
                     try:
                         k = KernelExec(base, self.cookies, fresh=True)
@@ -708,7 +732,9 @@ class Supervisor:
                             # 2) 解压仓库 + 交给 dshstack 起真 sshd（内部会处理运行时/密码/hostkey）
                             rc, out = k.shell(
                                 "mkdir -p $HOME/cann_infinite\n"
-                                "tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null || true\n"
+                                # 交给 dshstack 的 ensure_repo（含 VERSION 比对，不一致才重解）
+                                "bash $HOME/cann_infinite/bin/dshstack.sh ensure_repo 2>/dev/null || "
+                                "{ rm -rf $HOME/cann_infinite; mkdir -p $HOME/cann_infinite; tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null; }\n"
                                 "chmod +x $HOME/cann_infinite/bin/*.sh $HOME/cann_infinite/bin/*.py 2>/dev/null || true\n"
                                 "bash $HOME/cann_infinite/bin/dshstack.sh start_sshd 2>&1 | tail -3\n"
                                 "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; "

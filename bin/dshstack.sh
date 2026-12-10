@@ -182,7 +182,15 @@ ClientAliveCountMax 3
 Subsystem sftp internal-sftp
 CFG
 
-  # 5) 停旧进程（pidfile 精确，绝不用 pkill -f）
+  # 5) 已经健康就别动它（避免无谓抖动）
+  if alive_port 2222 && [ -x /usr/sbin/sshd ]; then
+    if pgrep -f '[s]shd -f' >/dev/null 2>&1; then
+      log "sshd 已在运行，跳过重启"
+      return 0
+    fi
+  fi
+
+  # 6) 停旧进程（pidfile 精确，绝不用 pkill -f）
   if [ -f "$STATE/sshd.pid" ]; then
     local oldpid; oldpid=$(cat "$STATE/sshd.pid" 2>/dev/null)
     case "$oldpid" in ''|*[!0-9]*) : ;; *) as_root kill -9 "$oldpid" 2>/dev/null || true ;; esac
@@ -197,7 +205,7 @@ CFG
   done
   sleep 1
 
-  # 6) 起服务
+  # 7) 起服务
   as_root /usr/sbin/sshd -f "$cfg" || { log "!! sshd 启动失败"; return 1; }
   sleep 2
   if alive_port 2222; then
@@ -301,6 +309,9 @@ case "${1:-start}" in
     [ -f "$STATE/stack.pid" ] && kill "$(cat "$STATE/stack.pid")" 2>/dev/null
     rm -f "$STATE/stack.pid"
     echo stopped
+    ;;
+  ensure_repo)
+    ensure_repo && echo "repo_ok $(cat "$HOME/cann_infinite/VERSION" 2>/dev/null)"
     ;;
   start_sshd)
     start_sshd

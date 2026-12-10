@@ -160,3 +160,77 @@ Host nb
 
 - `sshd-paramiko.py` 保留在仓库但**不再使用**（仅作历史参考）
 - 若将来需要免密登录，把公钥写进 `~/.ssh/authorized_keys` 即可（OpenSSH 原生支持）
+
+---
+
+## 9. 追加发现（20:20 之后）
+
+### 缺陷 6 · 自愈每 2 分钟无条件重启
+
+```python
+if st == 1 and now - self._last_stack_check > 120:
+    self._ensure_stack(raw)      # 不管健不健康，一律重跑
+```
+
+`start_sshd` 内部又先 `kill` 旧进程 → 每 2 分钟把好好的 sshd 杀掉一次。
+**表面看"服务一直在重启"，实际是自愈机制自己在搞破坏。**
+
+修法（两处）：
+
+**a) supervisor 先做健康检查，全过就 return**
+
+```
+SSH_ONLY 健康: proc=1 listen=1 banner=1 tunnel=1
+SSH_ONLY 全部健康，跳过自愈
+```
+
+**b) start_sshd 幂等**
+
+```bash
+if alive_port 2222 && pgrep -f '[s]shd -f' >/dev/null; then
+  log "sshd 已在运行，跳过重启"; return 0
+fi
+```
+
+### 缺陷 7 · `ensure_repo` 只在文件缺失时解压
+
+即使加了 VERSION 比对，supervisor 的 SSH_ONLY 分支仍直接 `tar xzf` 覆盖到已有目录，
+不删除旧文件、不校验版本。现已改为调用 `dshstack.sh ensure_repo`（内部比对 VERSION，
+不一致就 `rm -rf` 重解），并保留裸 tar 作为兜底。
+
+### 缺陷 8 · 残留的旧 watchdog 抢端口
+
+早前 `dshstack.sh start` 起的 watchdog（旧代码）一直循环调用 paramiko 版 sshd，
+与新的 OpenSSH 抢 2222：
+
+```
+OSError: [Errno 98] Address already in use
+  File "sshd-paramiko.py", line 369, in main
+```
+
+修法：SSH_ONLY 模式**不启动 watchdog**（由 supervisor 统一调度），
+并在 `start_sshd` 里按脚本路径精确清理 paramiko 残留（排除 `$$` 和 `$PPID`）。
+
+## 10. 最终验证
+
+| 客户端 | 结果 |
+|---|---|
+| WSL 本机（Linux cloudflared 2026.11.2） | **5/5** |
+| 192.168.1.3（Windows cloudflared.exe 2026.12.0） | **10/10** |
+
+健康检查输出：
+
+```
+proc=1 listen=1 banner=1 tunnel=1 → 跳过自愈
+```
+
+## 11. 教训总结
+
+| 教训 | 具体 |
+|---|---|
+| **验证必须走真实路径** | 我反复在容器里手动 cp + 手动测，测的是临时文件；重启后从包解压，全部还原 |
+| **部署要有版本戳** | 没有 VERSION 比对，PVC 上的旧代码永远不会被更新 |
+| **守护进程必须"先查后修"** | 无条件重启会造成"服务一直不稳"的假象 |
+| **不要用 pkill -f** | 执行脚本自身也在匹配范围内，`rc=-15` 是经典症状 |
+| **三层健康检查缺一不可** | 进程存在 ≠ 端口监听 ≠ 能握手 |
+| **纯 Python sshd 不可用于生产** | paramiko 在高并发/隧道场景下会丢 listen socket，无法通过补丁根治 |
