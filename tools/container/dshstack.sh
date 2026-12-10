@@ -30,6 +30,14 @@ sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
 PY
 }
 
+# 仓库瘦身包若没解开（bootstrap 早于包上传/被打断），启动前补一次
+ensure_repo() {
+  local d="$HOME/cann_infinite"
+  if [ ! -x "$d/bin/dshstack.sh" ] && [ -s "$HOME/cann_infinite_slim.tgz" ]; then
+    mkdir -p "$d" && tar xzf "$HOME/cann_infinite_slim.tgz" -C "$d" 2>/dev/null && log "slim 包自动解压"
+  fi
+}
+
 start_web() {
   if [ -s "$STATE/api-key" ]; then export DEEPSEEK_API_KEY="$(cat "$STATE/api-key")"; fi
   # CANN 9.1.0 缺 DVPP，用 9.2.1 的库兜底（详见 docs/notebook-dsh/12-cann-parity.md）
@@ -160,6 +168,7 @@ ensure_tunnel() {
 }
 
 watch() {
+  ensure_repo
   while true; do
     alive_port "$PORT"       || { log "dsh web 不在，拉起";        start_web || true; }
     alive_port "$GATE_PORT" || { log "gateway 不在，拉起";        start_gate || true; }
