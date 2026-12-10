@@ -298,3 +298,93 @@ SSH_ONLY 版本落后 (2026-12-10-r7 -> 2026-12-10-r9)，强制部署
 | WSL 本机 | **8/8** |
 | 192.168.1.3 WSL | **10/10** |
 | 跨多个自愈周期 | 稳定（不再被自己搞挂） |
+
+---
+
+## 15. 2 小时自动重启实测（22:54 回收）
+
+### 完整时间线
+
+```
+22:54:21  状态 1 -> closed（旧实例 20:53:13 起，正好 2h01m）
+22:54:41  状态 2 -> open（新实例 22:54:30）
+22:55:21  自愈触发
+22:55:24  健康 proc=0；版本落后(空 -> r10) → 强制部署
+22:55:32  slim 包推送完成 3.1MB
+22:55:35  sshd 运行时推送完成 2.9MB
+22:56:37  SSH_ONLY 推送完成 74.5s
+22:56:49  ❌ rc=2  /usr/sbin/sshd: error while loading shared libraries: libwrap.so.0
+22:57:03  隧道 alive
+22:57:28  再次自愈 → 22:57:48 ❌ rc=2 同样错误
+```
+
+**结论：流程按预期执行了（状态检测 → 版本比对 → 强制部署 → 健康检查），但 sshd 启动失败。**
+
+### 根因：tar 默认不跟随符号链接
+
+```bash
+ldd /usr/sbin/sshd | awk '/=>/{print $3}'
+# → /lib/aarch64-linux-gnu/libwrap.so.0     ← 这是符号链接
+
+tar -C / -czf rt.tgz $(...这些路径...)
+# → 包里只有「符号链接」，目标文件 libwrap.so.0.7.6 没进包
+```
+
+解压后：
+```
+/lib/aarch64-linux-gnu/libwrap.so.0 -> libwrap.so.0.7.6   （链接在）
+libwrap.so.0.7.6                                          （目标缺失）
+→ ldd: libwrap.so.0 => not found
+```
+
+**两个错误的尝试：**
+1. 只用 `ldd` 路径 → 只有符号链接，目标缺失
+2. 只用 `readlink -f` 真实路径 → SONAME 缺失，`ldd` 仍找不到
+
+**正确做法：两者都要。**
+
+```bash
+ALL=$(ldd /usr/sbin/sshd | awk '/=>/{print $3}')      # 符号链接（提供 SONAME）
+REAL=$(echo "$ALL" | xargs -r readlink -f)            # 真实文件
+SEC=$(find /usr/lib/*/security -name "*.so")          # PAM 模块
+NSS=$(find /usr/lib/*/libnss_*.so*)                   # NSS
+tar -C / -czf rt.tgz $(printf '%s\n' $ALL $REAL $SEC $NSS ... | sed 's|^/||' | sort -u)
+```
+
+### 修正后的包
+
+```
+pkg=6.1MB
+symlinks=24      符号链接（SONAME）
+files=112        含真实库文件
+```
+
+### 决定性验证（隔离环境）
+
+```bash
+rm -rf /tmp/rt_test && mkdir -p /tmp/rt_test
+tar -C /tmp/rt_test -xzf sshd_rt.tgz
+LD_LIBRARY_PATH=/tmp/rt_test/usr/lib/aarch64-linux-gnu ldd /tmp/rt_test/usr/sbin/sshd | grep -c "not found"
+# → 0
+LD_LIBRARY_PATH=... /tmp/rt_test/usr/sbin/sshd -t -f sshd_config
+# → rc=0
+```
+
+**包已自包含，解压即用，不需要 apt。**
+
+### 本次回收的耗时
+
+| 阶段 | 耗时 |
+|---|---|
+| 平台 closed → open | 20 s |
+| 自愈触发到开始推送 | 43 s |
+| 推送（slim 3.1MB + sshd_rt 2.9MB + cloudflared 37MB） | 74.5 s |
+| 起 sshd | 失败（libwrap） |
+| **不可用总时长** | **约 4 分钟**（因 sshd 失败） |
+
+若包正确，预计：**open → 可用约 90~110 s**。
+
+### 教训
+
+> **任何"打包运行时"的操作，都必须验证「解压后能否独立运行」**，
+> 而不是只看「打包是否成功」。符号链接是这类 bug 的高发点。

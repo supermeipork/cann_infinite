@@ -145,12 +145,19 @@ start_sshd() {
       # 装成功就打包到 PVC，下次免 apt
       if [ -x /usr/sbin/sshd ]; then
         as_root mkdir -p "$HOME/sshd_rt"
-        as_root tar -C / -czf "$rt" \
-          usr/sbin/sshd \
-          $(ldd /usr/sbin/sshd 2>/dev/null | awk '/=>/{print $3}' | sed 's|^/||' | tr '\n' ' ') \
+        # 关键：符号链接（SONAME）和真实文件都要打进去。
+        # 只打 ldd 输出的是符号链接 → 解压后目标文件缺失（libwrap.so.0 -> .7.6 断链）。
+        # 只用 readlink -f 拿真实路径 → SONAME 缺失，ldd 仍报 not found。
+        local ALL REAL SEC NSS LIST
+        ALL=$(ldd /usr/sbin/sshd 2>/dev/null | awk '/=>/{print $3}')
+        REAL=$(echo "$ALL" | xargs -r readlink -f 2>/dev/null)
+        SEC=$(find /usr/lib/*/security /lib/*/security -name "*.so" 2>/dev/null | sort -u)
+        NSS=$(find /usr/lib/*-linux-gnu* /lib/*-linux-gnu* -maxdepth 1 -name "libnss_*.so*" 2>/dev/null | sort -u)
+        LIST=$(printf '%s\n' $ALL $REAL $SEC $NSS usr/sbin/sshd \
           etc/pam.d/sshd etc/pam.d/common-auth etc/pam.d/common-account \
-          etc/pam.d/common-password etc/pam.d/common-session \
-          lib/x86_64-linux-gnu/security 2>/dev/null
+          etc/pam.d/common-password etc/pam.d/common-session etc/nsswitch.conf \
+          | sed 's|^/||' | sort -u | tr '\n' ' ')
+        as_root tar -C / -czf "$rt" $LIST 2>/dev/null
         as_root chmod 644 "$rt" 2>/dev/null || true
         log "sshd 运行时已缓存到 PVC"
       fi
