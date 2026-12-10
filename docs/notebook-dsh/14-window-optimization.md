@@ -376,3 +376,62 @@ if sync_enabled and ready_for_sync and now - last_sync > 120:
    ```bash
    ssh nb 'bash /opt/atomgit/labstate/state_sync.sh collect'
    ```
+
+---
+
+## 12. SSH_ONLY 模式的两个致命缺口（已修，2026-12-10 实踩）
+
+### 缺口 1：slim 包没推 → 仓库为空 → sshd 脚本不存在
+
+第一次进入 SSH_ONLY 模式时，容器里：
+
+```
+repo: 0                                   ← cann_infinite/bin 为空
+sshd script: （空）
+paramiko: missing
+slim 缺失                                  ← /opt/atomgit/cann_infinite_slim.tgz 不存在
+```
+
+原因：`_ensure_stack` 的 SSH_ONLY 分支依赖 `sync_dir/cann_infinite_slim.tgz`，
+但本地 `state/userdata/` 里**没有这个文件**（之前一直是 supervisor 现场打包到 /tmp 的）。
+
+**修法**：SSH_ONLY 分支里若本地没有 slim 包，**现场从仓库打包**，
+并强制 `_push_file`（不走 hash 去重）。
+
+### 缺口 2：隧道没起 → websocket bad handshake
+
+库和 sshd 都好了，但 `ssh nb` 仍报：
+
+```
+Connection closed by UNKNOWN port 65535
+```
+
+查容器：
+
+```
+cfstate/  empty                ← 凭据没有
+tunnel/   cloudflared 缺失     ← 二进制没有
+```
+
+原因：SSH_ONLY 分支 `return` 太早，**跳过了 `_upload_cloudflare` 和 `_ensure_cloudflared`**。
+而 `ssh nb` 的流量走的是 Cloudflare 隧道，没有隧道就没有入口。
+
+**修法**：SSH_ONLY 分支在起完 sshd 后，**补上隧道自愈**：
+
+```python
+self._ensure_cloudflared(base)          # 二进制缺失就推分片
+# 隧道进程不在就拉起来
+pgrep -f 'tunnel --config' || { cloudflared tunnel --config ... run & }
+```
+
+### 教训
+
+> SSH_ONLY 的"最小依赖"不只是「仓库 + paramiko + 密码」，**还必须有隧道**。
+> 少了任意一环，`ssh nb` 就是 `bad handshake`。
+
+现在两个缺口都补上了，下次重建会：
+1. 推 slim（没有就现场打包）
+2. 推 dsh-home（含 ssh-pass）
+3. 装 paramiko + 起 sshd
+4. 推 cloudflared 分片 + 凭据 + 起隧道
+5. 每 120 秒探 2222 + 隧道，不通就重启

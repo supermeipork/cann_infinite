@@ -675,10 +675,22 @@ class Supervisor:
                     try:
                         k = KernelExec(base, self.cookies, fresh=True)
                         try:
-                            # 1a) 先推 slim 包（3.1MB，解压出 dshstack/sshd）
+                            # 1a) 先推 slim 包（必须，解压出 dshstack/sshd）
                             slim = self.sync_dir / "cann_infinite_slim.tgz"
+                            if not slim.exists():
+                                # 本地没有就现场打包
+                                import subprocess, tempfile
+                                repo = self.root.parent / "cann_infinite_repo"
+                                if (repo / "bin").exists():
+                                    subprocess.run(["tar", "-C", str(repo), "-czf", str(slim),
+                                                    "--exclude=assets/dsh-parts", "--exclude=assets/cf",
+                                                    "--exclude=docs", "--exclude=.git", "."],
+                                                   capture_output=True)
                             if slim.exists():
                                 self._push_file(base, slim, "cann_infinite_slim.tgz", k)
+                                log.info("SSH_ONLY: slim 包已推 %.1fMB", slim.stat().st_size / 1048576)
+                            else:
+                                log.error("SSH_ONLY: 本地没有 slim 包，跳过（无法起 sshd）")
                             # 1b) 推 home 快照（含 ssh-pass）
                             home = self.sync_dir / "dsh-home.tgz"
                             if home.exists():
@@ -713,6 +725,23 @@ class Supervisor:
                     # SSH_ONLY 也要采集工作区（sync 分支在 tick 里，这里只标记允许采集）
                     if self._restored_at == 0:
                         self._restored_at = _now()
+                    # 关键：SSH 走隧道，隧道必须活着
+                    try:
+                        self._ensure_cloudflared(base)
+                        k2 = KernelExec(base, self.cookies, fresh=True)
+                        try:
+                            rc2, out2 = k2.shell(
+                                "mkdir -p $HOME/tunnel; "
+                                "pgrep -f 'tunnel --config' >/dev/null && echo tunnel_alive || "
+                                "{ pkill -f 'tunnel --config' 2>/dev/null; sleep 1; "
+                                "  (setsid nohup $HOME/tunnel/cloudflared tunnel --config $HOME/cfstate/cf-config.yml run "
+                                "   > $HOME/.dshweb/cf.log 2>&1 &); sleep 12; echo tunnel_started; }",
+                                timeout=120)
+                            log.info("SSH_ONLY 隧道: %s", (out2 or "").strip()[-60:])
+                        finally:
+                            k2.close()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("SSH_ONLY 隧道自愈失败: %s", e)
                     return
                 try:
                     self._ensure_cloudflared(base)
