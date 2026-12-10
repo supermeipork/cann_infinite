@@ -1129,19 +1129,13 @@ dsh --version 2>&1 | head -1
 
         # 已就绪：确保 dsh 全家桶在跑（自愈，幂等）
         # 健康时 5 分钟一次心跳即可；入口不通时上面已把 _last_stack_check 归零
-        if st == 1 and self.ssh_only and _now() - self._last_stack_check > 120:
-            # SSH_ONLY：只要 2222 活着就不动
+        # 自愈：SSH_ONLY 用 120s 心跳，完整模式用 300s
+        self._stack_interval = 120 if self.ssh_only else 300
+        if st == 1 and _now() - self._last_stack_check > self._stack_interval:
             self._last_stack_check = _now()
+            log.info("自愈：%s", "SSH_ONLY 快路径" if self.ssh_only else "启动 dsh 全家桶")
             try:
-                self._ensure_ssh_only_health(base)
-            except Exception as e:  # noqa: BLE001
-                log.debug("ssh_only 健康检查失败: %s", e)
-
-        if st == 1 and not self.ssh_only and _now() - self._last_stack_check > 300:
-            self._last_stack_check = _now()
-            log.info("自愈：启动 dsh 全家桶")
-            try:
-                self._ensure_stack(raw)
+                self._ensure_stack(raw)     # 内部有 ssh_only 分支
             except Exception as e:  # noqa: BLE001
                 log.warning("ensure_stack 失败: %s", e)
 
