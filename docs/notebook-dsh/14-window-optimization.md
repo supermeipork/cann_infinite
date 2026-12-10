@@ -203,3 +203,82 @@ SSH_ONLY 只是跳过 187MB 的 dsh 依赖，**不影响工作区快照**。
                                               实例回收后 ────┘
                                                             ▼
                                               tar -xzf → 新容器
+
+---
+
+## 10. SSH_ONLY 模式实测（2026-12-10）
+
+### 10.1 最小依赖链（第一性原理）
+
+`ssh nb` 只需要：
+
+```
+slim 包 3.2MB  →  dshstack/sshd-paramiko 脚本
+dsh-home.tgz 1.4MB  →  ssh-pass / ssh-user（4 字节 + 4 字节）
+paramiko  →  已在 venv 时 0s
+cloudflared  →  PVC 上已有，无需上传
+```
+
+**不需要**：187MB dsh 依赖、CANN、agent-api、ttyd、dsh web、gateway。
+
+### 10.2 容器内耗时实测
+
+```
+sshd_up after 1s
+总耗时 1s
+```
+
+从「文件已就位」到「2222 可连」只要 **1 秒**。
+
+### 10.3 完整窗口预估
+
+| 阶段 | 耗时 | 来源 |
+|---|---|---|
+| 平台 open → kernel 可写 | 60~90 s | 平台侧 |
+| 推 slim(3.2MB) + dsh-home(1.4MB) + 3 个小文件 | ~8 s | contents API |
+| 解压 + 装 paramiko + 起 sshd | **1~5 s** | 实测 |
+| **合计** | **70 ~ 105 s** | |
+
+对比默认模式（2.5~4 min），**省 2 分钟左右**。
+
+### 10.4 稳定性保障
+
+| 风险 | 保障 |
+|---|---|
+| sshd 挂了 | 守护进程每 120s 探 2222，不通就重启 |
+| ssh-pass 丢失 | `[ -s ]` 检查，缺则写默认 `atom` |
+| paramiko 未装 | `import` 检查，缺则 pip 装 |
+| slim 包没解压 | 命令里 `|| true` 兜底，每轮都重试 |
+| 公网探测误报 | SSH_ONLY 模式下**跳过** URL 探测（3090 本来就不起）|
+
+### 10.5 开启方式
+
+```yaml
+bootstrap:
+  env:
+    SKIP_JUDGE: "1"
+    SSH_ONLY: "1"
+```
+
+```bash
+systemctl --user restart labctl
+```
+
+### 10.6 关闭方式（随时可回退）
+
+```yaml
+env:
+  SSH_ONLY: "0"
+```
+
+切回后 dsh web / API / Web 终端恢复。
+
+### 10.7 注意
+
+**SSH_ONLY=1 时以下入口不可用：**
+
+- `https://dsh.zhongmengdong.tech/`（dsh web）
+- `https://api.zhongmengdong.tech/`（AI API）
+- `https://nb.zhongmengdong.tech/`（Web 终端）
+
+**只有 `ssh nb` 可用。**

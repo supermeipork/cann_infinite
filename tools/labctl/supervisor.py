@@ -636,6 +636,23 @@ class Supervisor:
         tar = self.sync_dir / "userdata.tar.gz"
         log.info("已同步用户态快照 %s MB", round(tar.stat().st_size / 1048576, 2) if tar.exists() else 0)
 
+    def _ensure_ssh_only_health(self, base: str) -> None:
+        """SSH_ONLY 模式：2222 不通就重跑快路径。"""
+        k = KernelExec(base, self.cookies, fresh=True)
+        try:
+            rc, out = k.shell(
+                "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo up || echo down", timeout=30)
+            if "up" not in (out or ""):
+                log.warning("SSH_ONLY: 2222 不通，重启 sshd")
+                k.shell(
+                    "pkill -f sshd-paramiko 2>/dev/null || true; sleep 1; "
+                    "(setsid nohup /opt/venv/bin/python $HOME/cann_infinite/bin/sshd-paramiko.py "
+                    "> $HOME/.dshweb/sshd.log 2>&1 &); sleep 3; "
+                    "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo restart_ok || echo restart_fail",
+                    timeout=60)
+        finally:
+            k.close()
+
     def _ensure_stack(self, raw: dict) -> None:
         """保证 dsh web + 网关在跑：仓库不在就上传瘦身包，wrapper 坏了就重建。"""
         base, _tok = self._discover_lab(raw)
@@ -651,20 +668,48 @@ class Supervisor:
             try:
                 self._upload_repo(base)      # 内部按内容 hash 去重
                 if self.ssh_only:
-                    # 快路径：只要仓库 + dsh-home(含 ssh-pass) + paramiko + 起 sshd
-                    self._sync_restore(base)
-                    k = KernelExec(base, self.cookies, fresh=True)
+                    # 快路径：最小集合 —— slim 包 + dsh-home(ssh-pass) + paramiko + sshd
+                    # 跳过：187MB dsh 依赖、cloudflared 分片、cf 凭据、CANN
+                    t0 = _now()
+                    # 1) 只推 home 快照（含 ssh-pass/ssh-user），不推 dsh 分片
                     try:
-                        k.shell("mkdir -p $HOME/cann_infinite && "
-                                "tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null; "
-                                "chmod +x $HOME/cann_infinite/bin/*.sh $HOME/cann_infinite/bin/*.py 2>/dev/null; "
-                                "sudo -n /opt/venv/bin/pip install -q --no-warn-script-location paramiko 2>&1 | tail -1; "
-                                "SSH_ONLY=1 bash $HOME/cann_infinite/bin/dshstack.sh start; "
-                                "sleep 4; (exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo sshd_up || echo sshd_down",
-                                timeout=180)
-                        log.info("SSH_ONLY 快路径完成")
-                    finally:
-                        k.close()
+                        k = KernelExec(base, self.cookies, fresh=True)
+                        try:
+                            # 1a) 先推 slim 包（3.1MB，解压出 dshstack/sshd）
+                            slim = self.sync_dir / "cann_infinite_slim.tgz"
+                            if slim.exists():
+                                self._push_file(base, slim, "cann_infinite_slim.tgz", k)
+                            # 1b) 推 home 快照（含 ssh-pass）
+                            home = self.sync_dir / "dsh-home.tgz"
+                            if home.exists():
+                                self._push_file(base, home, "labstate/dsh-home.tgz", k)
+                            for name in ("ssh-pass", "ssh-user", "ssh_host_rsa_key"):
+                                f = self.sync_dir / name
+                                if f.exists():
+                                    self._push_file(base, f, f"labstate/{name}", k)
+                            log.info("SSH_ONLY 推送完成 %.1fs", _now() - t0)
+
+                            # 2) 解压 + 装 paramiko + 起 sshd（一次 shell 搞定）
+                            rc, out = k.shell(
+                                "set -e\n"
+                                "mkdir -p $HOME/cann_infinite /opt/atomgit/labstate\n"
+                                "tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null || true\n"
+                                "mkdir -p $HOME/.dshweb\n"
+                                "for f in ssh-pass ssh-user; do [ -f $HOME/labstate/$f ] && cp -f $HOME/labstate/$f $HOME/.dshweb/$f; done\n"
+                                "[ -s $HOME/.dshweb/ssh-pass ] || printf atom > $HOME/.dshweb/ssh-pass\n"
+                                "chmod 600 $HOME/.dshweb/ssh-pass 2>/dev/null || true\n"
+                                "/opt/venv/bin/python -c 'import paramiko' 2>/dev/null || sudo -n /opt/venv/bin/pip install -q --no-warn-script-location paramiko\n"
+                                "chmod +x $HOME/cann_infinite/bin/*.py $HOME/cann_infinite/bin/*.sh 2>/dev/null || true\n"
+                                "pkill -f sshd-paramiko 2>/dev/null || true\n"
+                                "(setsid nohup /opt/venv/bin/python $HOME/cann_infinite/bin/sshd-paramiko.py > $HOME/.dshweb/sshd.log 2>&1 &)\n"
+                                "for i in 1 2 3 4 5 6 7 8; do sleep 1; (exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && { echo sshd_up; break; }; done\n",
+                                timeout=170)
+                            log.info("SSH_ONLY rc=%s 总耗时 %.1fs | %s",
+                                     rc, _now() - t0, (out or "").replace("\n", " ")[-160:])
+                        finally:
+                            k.close()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("SSH_ONLY 快路径失败: %s", e)
                     return
                 try:
                     self._ensure_cloudflared(base)
@@ -1014,7 +1059,7 @@ dsh --version 2>&1 | head -1
             return {"status": label, "action": "start"}
 
         # 外网可达性检查（每 2 分钟）：https://<host>/ 必须 200/302
-        if st == 1 and _now() - getattr(self, "_last_url_check", 0) > 120:
+        if st == 1 and not self.ssh_only and _now() - getattr(self, "_last_url_check", 0) > 120:
             self._last_url_check = _now()
             try:
                 import requests as _rq
@@ -1052,7 +1097,15 @@ dsh --version 2>&1 | head -1
 
         # 已就绪：确保 dsh 全家桶在跑（自愈，幂等）
         # 健康时 5 分钟一次心跳即可；入口不通时上面已把 _last_stack_check 归零
-        if st == 1 and _now() - self._last_stack_check > 300:
+        if st == 1 and self.ssh_only and _now() - self._last_stack_check > 120:
+            # SSH_ONLY：只要 2222 活着就不动
+            self._last_stack_check = _now()
+            try:
+                self._ensure_ssh_only_health(base)
+            except Exception as e:  # noqa: BLE001
+                log.debug("ssh_only 健康检查失败: %s", e)
+
+        if st == 1 and not self.ssh_only and _now() - self._last_stack_check > 300:
             self._last_stack_check = _now()
             log.info("自愈：启动 dsh 全家桶")
             try:
