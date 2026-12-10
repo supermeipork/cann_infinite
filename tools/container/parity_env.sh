@@ -250,7 +250,7 @@ if [ ! -x /usr/local/bin/dsh ] && [ -f /usr/local/node-v24.19.0/lib/node_modules
 fi
 
 # ---------- Jupyter 反代 + dsh 全家桶 ----------
-JID=a2806ac0991d466f81a2875795850efa
+JID=4ea8662499034ec1955e7f8cc6453d26
 proxy_loaded() {
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8888/online-action/$JID/proxy/3091/" 2>/dev/null)
