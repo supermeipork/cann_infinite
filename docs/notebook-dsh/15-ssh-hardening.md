@@ -388,3 +388,64 @@ LD_LIBRARY_PATH=... /tmp/rt_test/usr/sbin/sshd -t -f sshd_config
 
 > **任何"打包运行时"的操作，都必须验证「解压后能否独立运行」**，
 > 而不是只看「打包是否成功」。符号链接是这类 bug 的高发点。
+
+## 16. 缺陷 11 · cf-config.yml 路径写错
+
+SSH_ONLY 推送 Cloudflare 凭据时：
+
+```python
+("cf-config.yml", self.root / "cann_infinite_repo" / "bin" / "cf-config.yml")
+#                  ^^^^^^^^^ gitcode-lab-keepalive/
+#                               └── cann_infinite_repo 实际在 ../ 同级
+```
+
+路径不存在 → 静默跳过 → `cfstate/` 只有 2 个文件（cert.pem + tunnel json），
+**缺 `cf-config.yml`** → cloudflared 无 ingress 配置 → 隧道起不来 → `ssh nb` 一直 `bad handshake`。
+
+修法：统一从 `state/userdata/`（sync_dir）取，找不到才用绝对路径，且**缺失时打 warning**（不再静默）。
+
+```python
+src = self.sync_dir / name
+if not src.exists() and local:
+    src = local
+if src.exists():
+    self._push_file(base, src, f"cfstate/{name}", k)
+else:
+    log.warning("SSH_ONLY: 本地缺 %s（隧道会起不来）", name)
+```
+
+## 17. 最终部署清单（SSH 可用所需）
+
+| 文件 | 大小 | 作用 |
+|---|---|---|
+| `cann_infinite_slim.tgz` | 3.2 MB | dshstack / sshd 脚本 / VERSION |
+| `dsh-home.tgz` | 1.4 MB | 会话、插件、ssh-pass |
+| `sshd_rt.tgz` | **5.9 MB** | OpenSSH 二进制 + 全部依赖（自包含）|
+| `cf.part-*` | 37 MB | cloudflared 二进制 |
+| `cert.pem` | 282 B | Cloudflare 证书 |
+| `d20a87aa-….json` | 175 B | 隧道凭据 |
+| `cf-config.yml` | 450 B | ingress 配置 |
+| `ssh-pass` / `ssh-user` | 8 B | 认证 |
+
+**合计约 48 MB，需在每次实例重建后推送。**
+
+## 18. 2 小时重启的最终时间线（修正后预期）
+
+```
+T+0    实例 open
+T+20s  supervisor 检测到 open
+T+45s  自愈触发 → 版本比对
+T+50s  开始推送 48MB
+T+115s 推送完成
+T+120s sshd 起来（解压运行时 ~3s）
+T+135s 隧道注册完成
+T+140s ssh nb 可用
+```
+
+实测各环节：
+- slim 3.1MB → 2.6s
+- sshd_rt 5.9MB → 1~2s
+- cloudflared 37MB（2 片）→ 10s
+- 凭据 3 文件 → <1s
+- 解压运行时 → 3s
+- 隧道注册 → 12s

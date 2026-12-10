@@ -756,12 +756,17 @@ class Supervisor:
                             # Cloudflare 凭据（cert.pem / tunnel json / config），/opt/atomgit 清空后必推
                             for name, local in (
                                 ("cert.pem", None),
-                                ("cf-config.yml", self.root / "cann_infinite_repo" / "bin" / "cf-config.yml"),
+                                ("cf-config.yml", None),
                                 ("d20a87aa-4dc6-4b00-bb90-66ad0369425a.json", None),
                             ):
-                                src = local or (self.sync_dir / name)
+                                src = self.sync_dir / name
+                                if not src.exists() and local:
+                                    src = local
                                 if src.exists():
-                                    self._push_file(base, src, f"cfstate/{name}", k)
+                                    if self._push_file(base, src, f"cfstate/{name}", k):
+                                        log.info("SSH_ONLY: 凭据 %s 已推", name)
+                                else:
+                                    log.warning("SSH_ONLY: 本地缺 %s（隧道会起不来）", name)
                             log.info("SSH_ONLY 推送完成 %.1fs", _now() - t0)
 
                             # 2) 解压仓库 + 交给 dshstack 起真 sshd（内部会处理运行时/密码/hostkey）
