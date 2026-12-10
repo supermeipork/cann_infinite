@@ -127,7 +127,7 @@ start_sshd() {
     printf 'atom' > "$STATE/ssh-pass" && chmod 600 "$STATE/ssh-pass"
     log "ssh-pass 缺失，已写入默认密码"
   fi
-  (setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 &)
+  setsid -f "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1
   sleep 3
   alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
 }
@@ -137,7 +137,7 @@ start_agentapi() {
   [ -x "$py" ] || py=$(command -v python3)
   [ -f "$HOME/cann_infinite/bin/agent-api.py" ] || return 0
   alive_port 7788 && return 0
-  (setsid nohup "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1 &)
+  setsid -f "$py" "$HOME/cann_infinite/bin/agent-api.py" > "$STATE/agent-api.log" 2>&1
   sleep 2
   alive_port 7788 && log "agent-api up :7788" || log "agent-api 启动失败"
 }
