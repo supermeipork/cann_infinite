@@ -5,6 +5,11 @@
 set -uo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
 
+# root 包装：容器里 atomgit 有 passwordless sudo
+as_root() {
+  if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi
+}
+
 PORT="${DSHWEB_PORT:-3081}"
 GATE_PORT="${DSHGATE_PORT:-3090}"
 HOST="${DSHWEB_HOST:-dsh.zhongmengdong.tech}"
@@ -33,9 +38,21 @@ PY
 # 仓库瘦身包若没解开（bootstrap 早于包上传/被打断），启动前补一次
 ensure_repo() {
   local d="$HOME/cann_infinite"
-  if [ ! -x "$d/bin/dshstack.sh" ] && [ -s "$HOME/cann_infinite_slim.tgz" ]; then
-    mkdir -p "$d" && tar xzf "$HOME/cann_infinite_slim.tgz" -C "$d" 2>/dev/null && log "slim 包自动解压"
+  local pkg="$HOME/cann_infinite_slim.tgz"
+  [ -s "$pkg" ] || return 0
+
+  # 版本戳比对：包里的 VERSION 与已解压的不一致就强制重解。
+  # 这是"改了代码却不生效"的根因修复（PVC 上目录不会随重启清空）。
+  local want have=""
+  want=$(tar -xzOf "$pkg" ./VERSION 2>/dev/null | head -1)
+  [ -f "$d/VERSION" ] && have=$(head -1 "$d/VERSION")
+  if [ -n "$want" ] && [ "$want" = "$have" ] && [ -x "$d/bin/dshstack.sh" ]; then
+    return 0
   fi
+  log "仓库版本变更(${have:-空} -> ${want:-未知})，强制重解 slim 包"
+  rm -rf "$d"
+  mkdir -p "$d" && tar xzf "$pkg" -C "$d" 2>/dev/null || { log "!! slim 解压失败"; return 1; }
+  chmod +x "$d"/bin/*.sh "$d"/bin/*.py 2>/dev/null || true
 }
 
 start_web() {
@@ -112,25 +129,86 @@ ensure_paramiko() {
 }
 
 start_sshd() {
-  local py=/opt/venv/bin/python
-  [ -x "$py" ] || py=$(command -v python3)
-  [ -f "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
-  alive_port 2222 && return 0
-  ensure_paramiko
-  # 端口可能被上一个僵死的 sshd 占着（进程在但没监听），先清理
-  if ! alive_port 2222; then
-    pkill -9 -f sshd-paramiko 2>/dev/null || true
+  # 用系统 OpenSSH（paramiko 版在高压下会丢 listen socket，实测修了 10 次仍不稳）
+  local rt="$HOME/sshd_rt/sshd_rt.tgz"
+  local cfg="$HOME/.dshweb/sshd_config"
+
+  # 1) 运行时：PVC 上有打包就直接解压（省 apt，重启 ~3s）
+  if [ ! -x /usr/sbin/sshd ]; then
+    if [ -s "$rt" ]; then
+      as_root mkdir -p "$HOME/sshd_rt"
+      as_root tar -C / -xzf "$rt" 2>/dev/null && log "sshd 运行时已从 PVC 恢复"
+    else
+      log "sshd 运行时缺失，apt 安装（约 40s，仅首次）"
+      as_root apt-get update -qq >/dev/null 2>&1
+      DEBIAN_FRONTEND=noninteractive as_root apt-get install -y -qq openssh-server >/dev/null 2>&1
+      # 装成功就打包到 PVC，下次免 apt
+      if [ -x /usr/sbin/sshd ]; then
+        as_root mkdir -p "$HOME/sshd_rt"
+        as_root tar -C / -czf "$rt" \
+          usr/sbin/sshd \
+          $(ldd /usr/sbin/sshd 2>/dev/null | awk '/=>/{print $3}' | sed 's|^/||' | tr '\n' ' ') \
+          etc/pam.d/sshd etc/pam.d/common-auth etc/pam.d/common-account \
+          etc/pam.d/common-password etc/pam.d/common-session \
+          lib/x86_64-linux-gnu/security 2>/dev/null
+        as_root chmod 644 "$rt" 2>/dev/null || true
+        log "sshd 运行时已缓存到 PVC"
+      fi
+    fi
+  fi
+  [ -x /usr/sbin/sshd ] || { log "!! sshd 不可用"; return 1; }
+
+  # 2) 必要目录与 host key
+  as_root mkdir -p /run/sshd && as_root chmod 755 /run/sshd
+  [ -f "$HOME/.dshweb/ssh_host_ed25519_key" ] || \
+    ssh-keygen -t ed25519 -N "" -f "$HOME/.dshweb/ssh_host_ed25519_key" >/dev/null 2>&1
+
+  # 3) 密码（从 ssh-pass 读，默认 atom）
+  local _pw; _pw=$(_read_or "$STATE/ssh-pass" atom)
+  printf '%s:%s\n' "$(id -un)" "$_pw" | as_root chpasswd 2>/dev/null || \
+    log "!! 设置密码失败（免密登录不可用）"
+
+  # 4) 配置
+  as_root tee "$cfg" >/dev/null <<CFG
+Port 2222
+ListenAddress 0.0.0.0
+HostKey $HOME/.dshweb/ssh_host_ed25519_key
+PasswordAuthentication yes
+PermitRootLogin no
+UsePAM yes
+PidFile $STATE/sshd.pid
+ClientAliveInterval 30
+ClientAliveCountMax 3
+Subsystem sftp internal-sftp
+CFG
+
+  # 5) 停旧进程（pidfile 精确，绝不用 pkill -f）
+  if [ -f "$STATE/sshd.pid" ]; then
+    local oldpid; oldpid=$(cat "$STATE/sshd.pid" 2>/dev/null)
+    case "$oldpid" in ''|*[!0-9]*) : ;; *) as_root kill -9 "$oldpid" 2>/dev/null || true ;; esac
+    rm -f "$STATE/sshd.pid"
     sleep 1
   fi
-  # sshd 的 ssh-pass 若丢失（快照未恢复），补一个默认值，避免"进程在但认证失败"
-  if [ ! -s "$STATE/ssh-pass" ]; then
-    printf 'atom' > "$STATE/ssh-pass" && chmod 600 "$STATE/ssh-pass"
-    log "ssh-pass 缺失，已写入默认密码"
+  # 兼容：清理可能残留的 paramiko 版（按脚本路径精确匹配，排除自身）
+  for _p in $(pgrep -f 'cann_infinite/bin/sshd-paramiko[.]py' 2>/dev/null); do
+    [ "$_p" = "$$" ] && continue
+    [ "$_p" = "$PPID" ] && continue
+    as_root kill -9 "$_p" 2>/dev/null || true
+  done
+  sleep 1
+
+  # 6) 起服务
+  as_root /usr/sbin/sshd -f "$cfg" || { log "!! sshd 启动失败"; return 1; }
+  sleep 2
+  if alive_port 2222; then
+    log "sshd(OpenSSH) up :2222"
+  else
+    log "!! sshd 端口未监听"
+    return 1
   fi
-  setsid -f "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1
-  sleep 3
-  alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
 }
+
+_read_or() { [ -s "$1" ] && cat "$1" || echo "$2"; }
 
 start_agentapi() {
   local py=/opt/venv/bin/python
@@ -164,7 +242,7 @@ ensure_tunnel() {
   [ -f "$CF_HOME/cert.pem" ] || { log "缺少 Cloudflare 凭据"; return 1; }
   export TUNNEL_ORIGIN_CERT="$CF_HOME/cert.pem"
   [ -f "$CF_HOME/cf-config.yml" ] || { log "缺少 ingress 配置"; return 1; }
-  pkill -f "tunnel --config" 2>/dev/null || true
+  pkill -f "[t]unnel --config" 2>/dev/null || true
   sleep 1
   setsid nohup "$CF_BIN" tunnel --config "$CF_HOME/cf-config.yml" run \
     > "$CF_LOG" 2>&1 < /dev/null &
@@ -224,11 +302,14 @@ case "${1:-start}" in
     rm -f "$STATE/stack.pid"
     echo stopped
     ;;
+  start_sshd)
+    start_sshd
+    ;;
   status)
     alive_port "$PORT" && echo "dsh web :$PORT UP" || echo "dsh web :$PORT DOWN"
     alive_port "$GATE_PORT" && echo "gateway :$GATE_PORT UP" || echo "gateway :$GATE_PORT DOWN"
     pgrep -f "tunnel --config" >/dev/null && echo "tunnel UP" || echo "tunnel DOWN"
     [ -f "$URL_FILE" ] && echo "URL: $(cat "$URL_FILE")"
     ;;
-  *) echo "用法: dshstack {start|stop|status}"; exit 2 ;;
+  *) echo "用法: dshstack {start|stop|status|start_sshd}"; exit 2 ;;
 esac

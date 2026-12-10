@@ -637,17 +637,21 @@ class Supervisor:
         log.info("已同步用户态快照 %s MB", round(tar.stat().st_size / 1048576, 2) if tar.exists() else 0)
 
     def _ensure_ssh_only_health(self, base: str) -> None:
-        """SSH_ONLY 模式：2222 不通就重跑快路径。"""
+        """SSH_ONLY 三层健康检查：进程 → LISTEN(0A) → SSH banner 握手。"""
         k = KernelExec(base, self.cookies, fresh=True)
         try:
             rc, out = k.shell(
-                "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo up || echo down", timeout=30)
-            if "up" not in (out or ""):
-                log.warning("SSH_ONLY: 2222 不通，重启 sshd")
+                "P=$(pgrep -c -f '[s]shd-paramiko' 2>/dev/null || echo 0); "
+                "L=$(awk 'NR>1 && $2 ~ /:08AE$/ && $4==\"0A\"' /proc/net/tcp | wc -l); "
+                "B=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2222; head -c 20 <&3' 2>/dev/null | grep -c SSH-); "
+                "echo \"proc=$P listen=$L banner=$B\"", timeout=40)
+            log.info("SSH_ONLY 健康: %s", (out or "").strip())
+            if "listen=0" in (out or "") or "banner=0" in (out or ""):
+                log.warning("SSH_ONLY: sshd 不健康（listen/banner 失败），强制重启")
                 k.shell(
-                    "pkill -f sshd-paramiko 2>/dev/null || true; sleep 1; "
-                    "(setsid nohup /opt/venv/bin/python $HOME/cann_infinite/bin/sshd-paramiko.py "
-                    "> $HOME/.dshweb/sshd.log 2>&1 &); sleep 3; "
+                    "if [ -f $HOME/.dshweb/sshd.pid ]; then kill -9 $(cat $HOME/.dshweb/sshd.pid) 2>/dev/null || true; rm -f $HOME/.dshweb/sshd.pid; fi; sleep 1; "
+                    "setsid -f /opt/venv/bin/python $HOME/cann_infinite/bin/sshd-paramiko.py "
+                    "> $HOME/.dshweb/sshd.log 2>&1; sleep 3; "
                     "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo restart_ok || echo restart_fail",
                     timeout=60)
         finally:
@@ -701,20 +705,14 @@ class Supervisor:
                                     self._push_file(base, f, f"labstate/{name}", k)
                             log.info("SSH_ONLY 推送完成 %.1fs", _now() - t0)
 
-                            # 2) 解压 + 装 paramiko + 起 sshd（一次 shell 搞定）
+                            # 2) 解压仓库 + 交给 dshstack 起真 sshd（内部会处理运行时/密码/hostkey）
                             rc, out = k.shell(
-                                "set -e\n"
-                                "mkdir -p $HOME/cann_infinite /opt/atomgit/labstate\n"
+                                "mkdir -p $HOME/cann_infinite\n"
                                 "tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null || true\n"
-                                "mkdir -p $HOME/.dshweb\n"
-                                "for f in ssh-pass ssh-user; do [ -f $HOME/labstate/$f ] && cp -f $HOME/labstate/$f $HOME/.dshweb/$f; done\n"
-                                "[ -s $HOME/.dshweb/ssh-pass ] || printf atom > $HOME/.dshweb/ssh-pass\n"
-                                "chmod 600 $HOME/.dshweb/ssh-pass 2>/dev/null || true\n"
-                                "/opt/venv/bin/python -c 'import paramiko' 2>/dev/null || sudo -n /opt/venv/bin/pip install -q --no-warn-script-location paramiko\n"
-                                "chmod +x $HOME/cann_infinite/bin/*.py $HOME/cann_infinite/bin/*.sh 2>/dev/null || true\n"
-                                "pkill -f sshd-paramiko 2>/dev/null || true\n"
-                                "(setsid nohup /opt/venv/bin/python $HOME/cann_infinite/bin/sshd-paramiko.py > $HOME/.dshweb/sshd.log 2>&1 &)\n"
-                                "for i in 1 2 3 4 5 6 7 8; do sleep 1; (exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && { echo sshd_up; break; }; done\n",
+                                "chmod +x $HOME/cann_infinite/bin/*.sh $HOME/cann_infinite/bin/*.py 2>/dev/null || true\n"
+                                "bash $HOME/cann_infinite/bin/dshstack.sh start_sshd 2>&1 | tail -3\n"
+                                "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; "
+                                "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && { echo sshd_up; break; }; done\n",
                                 timeout=170)
                             log.info("SSH_ONLY rc=%s 总耗时 %.1fs | %s",
                                      rc, _now() - t0, (out or "").replace("\n", " ")[-160:])
@@ -733,9 +731,11 @@ class Supervisor:
                             rc2, out2 = k2.shell(
                                 "mkdir -p $HOME/tunnel; "
                                 "pgrep -f 'tunnel --config' >/dev/null && echo tunnel_alive || "
-                                "{ pkill -f 'tunnel --config' 2>/dev/null; sleep 1; "
-                                "  (setsid nohup $HOME/tunnel/cloudflared tunnel --config $HOME/cfstate/cf-config.yml run "
-                                "   > $HOME/.dshweb/cf.log 2>&1 &); sleep 12; echo tunnel_started; }",
+                                "{ [ -f $HOME/.dshweb/tunnel.pid ] && kill -9 $(cat $HOME/.dshweb/tunnel.pid) 2>/dev/null; sleep 1; "
+                                "  setsid -f $HOME/tunnel/cloudflared tunnel --config $HOME/cfstate/cf-config.yml run "
+                                "   > $HOME/.dshweb/cf.log 2>&1; sleep 2; "
+                                "  for _t in $(pgrep -f 'tunnel --config'); do [ \"$_t\" = \"$$\" ] && continue; echo $_t > $HOME/.dshweb/tunnel.pid; break; done; "
+                                "  sleep 10; echo tunnel_started; }",
                                 timeout=120)
                             log.info("SSH_ONLY 隧道: %s", (out2 or "").strip()[-60:])
                         finally:

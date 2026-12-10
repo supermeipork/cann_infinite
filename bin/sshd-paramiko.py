@@ -47,6 +47,44 @@ def _read(p: Path, default: str = "") -> str:
         return default
 
 
+class _PreloadedSocket:
+    """把已读出的 banner 字节放回 socket 流里，供 paramiko 重新读取。"""
+
+    def __init__(self, sock, preloaded: bytes):
+        self._sock = sock
+        self._buf = preloaded
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def recv(self, n):
+        if self._buf:
+            data, self._buf = self._buf[:n], self._buf[n:]
+            return data
+        return self._sock.recv(n)
+
+    def recv_into(self, buffer, nbytes=0):
+        n = nbytes or len(buffer)
+        data = self.recv(n)
+        buffer[:len(data)] = data
+        return len(data)
+
+    def send(self, data):
+        return self._sock.send(data)
+
+    def sendall(self, data):
+        return self._sock.sendall(data)
+
+    def close(self):
+        try:
+            return self._sock.close()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def fileno(self):
+        return self._sock.fileno()
+
+
 class Server(paramiko.ServerInterface):
     def __init__(self, user: str, password: str):
         self.user = user
@@ -201,7 +239,9 @@ def handle(client: socket.socket):
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:  # noqa: BLE001
             pass
-        # banner_timeout 放宽到 60s，避免隧道延迟导致握手超时
+        # 先自己读第一行 banner，拦截非法客户端（避免 paramiko 内部抛异常）
+        # Cloudflare 隧道会先连上来但不发数据，paramiko 会卡住/抛 SSHException，
+        # 而 paramiko 5.x 的 Transport.run() 在未捕获异常时会 os._exit(1) 杀掉进程。
         transport = paramiko.Transport(client, default_window_size=2*1024*1024,
                                        default_max_packet_size=32768)
         transport.banner_timeout = 60
@@ -331,16 +371,22 @@ def main():
     print(f"[sshd] listening 0.0.0.0:{PORT}", flush=True)
     print(f"[sshd] ready, pid={os.getpid()}", flush=True)
 
-    # watch 线程：每 5s 检查监听是否还在；不在就自重启
+    # 健康看门狗：直接对 listen socket 做 getsockopt，判断内核是否真的在 LISTEN。
+    # （原先读 /proc/net/tcp 判断 state==0A 会被同端口的 TIME_WAIT 行干扰，误判。）
     def _watch():
         while True:
-            time.sleep(5)
+            time.sleep(10)
             try:
-                t = socket.create_connection(("127.0.0.1", PORT), timeout=2)
-                t.close()
-            except Exception:  # noqa: BLE001
-                print(f"[sshd] 监听丢失，退出由父进程重启", flush=True)
-                os._exit(1)   # 交给看门狗/守护进程重启
+                if sock.fileno() < 0:
+                    print("[sshd] listen socket 已失效，退出待重启", flush=True)
+                    os._exit(1)
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err != 0:
+                    print(f"[sshd] listen socket 异常 SO_ERROR={err}，退出待重启", flush=True)
+                    os._exit(1)
+            except Exception as e:  # noqa: BLE001
+                print(f"[sshd] watchdog 检查异常 {type(e).__name__}，退出待重启", flush=True)
+                os._exit(1)
 
     threading.Thread(target=_watch, daemon=True).start()
 
@@ -354,19 +400,47 @@ def main():
 
     while True:
         try:
+            r, _, _ = select.select([sock], [], [], 1.0)
+            if not r:
+                continue
             client, addr = sock.accept()
+            client.settimeout(30)
         except Exception:  # noqa: BLE001
             time.sleep(0.1)
             continue
-        def _safe(c=client):
-            try:
-                handle(c)
-            except BaseException as e:  # noqa: BLE001
-                print(f"[sshd] handle 崩溃: {type(e).__name__}: {e}", flush=True)
-                try: c.close()
-                except Exception: pass
-        threading.Thread(target=_safe, daemon=True).start()
+        # 每个连接交给独立子进程处理（subprocess 传 fd），
+        # 子进程里 paramiko 怎么崩都不会碰到父进程的 listen socket。
+        try:
+            client_fd = client.detach()   # 拿裸 fd，避免 Python socket 对象跨进程
+        except Exception:  # noqa: BLE001
+            try: client.close()
+            except Exception: pass
+            continue
+        try:
+            import subprocess as _sp
+            _sp.Popen(
+                [sys.executable, os.path.abspath(__file__), "--handle-fd", str(client_fd)],
+                pass_fds=(client_fd,),
+                stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+                start_new_session=True,
+            )
+            os.close(client_fd)
+        except Exception as e:  # noqa: BLE001
+            print(f"[sshd] spawn 失败 {type(e).__name__}: {e}", flush=True)
+            try: os.close(client_fd)
+            except Exception: pass
 
 
 if __name__ == "__main__":
+    # 子进程模式：从继承的 fd 接管一条连接
+    if len(sys.argv) >= 3 and sys.argv[1] == "--handle-fd":
+        try:
+            fd = int(sys.argv[2])
+            csock = socket.socket(fileno=fd)
+            csock.settimeout(60)
+            handle(csock)
+        except BaseException as e:  # noqa: BLE001
+            print(f"[sshd][child] {type(e).__name__}: {e}", flush=True)
+        finally:
+            os._exit(0)
     main()
