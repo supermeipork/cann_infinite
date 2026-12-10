@@ -109,6 +109,11 @@ start_sshd() {
   [ -f "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
   alive_port 2222 && return 0
   ensure_paramiko
+  # sshd 的 ssh-pass 若丢失（快照未恢复），补一个默认值，避免"进程在但认证失败"
+  if [ ! -s "$STATE/ssh-pass" ]; then
+    printf 'atom' > "$STATE/ssh-pass" && chmod 600 "$STATE/ssh-pass"
+    log "ssh-pass 缺失，已写入默认密码"
+  fi
   (setsid nohup "$py" "$HOME/cann_infinite/bin/sshd-paramiko.py" > "$STATE/sshd.log" 2>&1 &)
   sleep 3
   alive_port 2222 && log "sshd(paramiko) up :2222" || log "sshd 启动失败"
