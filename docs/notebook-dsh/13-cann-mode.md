@@ -92,3 +92,58 @@ curl -H "Referer: https://www.hiascend.com/" \
 | 实现 | `container/parity_env.sh`（`SKIP_JUDGE` 分支） |
 | 环境注入 | `labctl/supervisor.py` → `_boot_env()` 把 `bootstrap.env` 拼成 `VAR=VAL` 前缀 |
 | ops 包缓存 | `/opt/atomgit/artifacts/cann910b-ops.run` |
+
+---
+
+## 7. 为什么容器重建后入口恢复慢（2026-12-10 实测分析）
+
+现象：实例 `10:17:27` 启动，但 `10:30` 仍 `dsh=530 / jupyter_api=502`，SSH 隧道报
+`websocket: bad handshake`。
+
+### 真实原因（按时间线）
+
+```
+10:17:27  实例 open（JupyterLab 页面 200，但 /api/status 502）
+10:18:44  守护进程自愈：推仓库、推凭据
+10:19:07  恢复 ~/.dsh
+10:19:18  stack 自愈 rc=0 但三端口全 DOWN   ← Jupyter kernel 通道未就绪
+10:23:56  第二次自愈 → gateway/tunnel UP
+10:30:32  状态 1 → closed                  ← 又到期了
+```
+
+**三个叠加因素：**
+
+| 因素 | 影响 |
+|---|---|
+| 平台启动后 Jupyter kernel 需要额外 1~2 分钟才可用 | `_run_remote` 失败 → 推文件/起服务全部延后 |
+| 守护进程心跳 300s（健康态降频的副作用） | 第一次失败后要等 5 分钟才重试 |
+| 恢复 `~/.dsh` + 装依赖串行 | 又多 1~2 分钟 |
+
+### 已修
+
+1. **实例从 closed 恢复时立即自愈**（不等 300s 心跳）
+```python
+if st == 1 and self.state.get("last_status") == 0:
+    self._last_stack_check = 0
+    self._restored_at = 0
+    log.info("实例刚从 closed 恢复，立即自愈")
+```
+
+2. **公网探测失败时输出容器端口快照**，区分"隧道挂"还是"服务没起"
+```
+固定入口 530 不可用，重启 stack  容器端口: 2222:up 3081:up 3090:up 7681:up 7788:up
+```
+有了这行，一眼能看出是隧道问题还是容器问题。
+
+### 仍然存在的固有延迟
+
+| 阶段 | 耗时 | 能否压缩 |
+|---|---|---|
+| 平台 open → Jupyter kernel 可用 | 60~120 s | ❌ 平台侧 |
+| 推仓库 + 凭据 | ~5 s | ✅ 已并发 |
+| 恢复 `~/.dsh` | ~10 s | ✅ 已优化 |
+| dsh 依赖（分片） | 38 s（并发） | ✅ 已优化 |
+| 起 dsh + 网关 + 隧道 | ~30 s | ✅ |
+| **合计** | **2.5 ~ 4 min** | 受第一项限制 |
+
+**结论：瓶颈是平台启动 Jupyter kernel 的时间，不是我们的脚本。**

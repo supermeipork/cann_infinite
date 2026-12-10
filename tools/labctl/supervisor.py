@@ -998,13 +998,35 @@ dsh --version 2>&1 | head -1
                 import requests as _rq
                 r = _rq.get("https://dsh.zhongmengdong.tech/", timeout=15, allow_redirects=False)
                 if r.status_code not in (200, 302):
-                    log.warning("固定入口 %s 不可用，重启 stack", r.status_code)
+                    # 区分：隧道挂了 vs 服务没起
+                    detail = ""
+                    try:
+                        base2, _t2 = self._discover_lab(raw)
+                        if base2:
+                            k2 = KernelExec(base2, self.cookies, fresh=True)
+                            try:
+                                _rc, ports = k2.shell(
+                                    "for p in 2222 3081 3090 7681 7788; do "
+                                    "(exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo -n \"$p:up \"; done",
+                                    timeout=30)
+                                detail = f" 容器端口: {ports or '全部不通'}"
+                            finally:
+                                k2.close()
+                    except Exception:  # noqa: BLE001
+                        detail = " 容器不可达"
+                    log.warning("固定入口 %s 不可用，重启 stack%s", r.status_code, detail)
                     self._stack_busy = False
                     self._last_stack_check = 0
             except Exception as e:  # noqa: BLE001
                 log.warning("固定入口探测失败: %s", e)
                 self._stack_busy = False
                 self._last_stack_check = 0
+
+        # 新实例（gen 变了）或刚从 closed 恢复：立刻自愈，不等心跳周期
+        if st == 1 and self.state.get("last_status") == 0:
+            self._last_stack_check = 0
+            self._restored_at = 0
+            log.info("实例刚从 closed 恢复，立即自愈")
 
         # 已就绪：确保 dsh 全家桶在跑（自愈，幂等）
         # 健康时 5 分钟一次心跳即可；入口不通时上面已把 _last_stack_check 归零
