@@ -117,6 +117,11 @@ start_sshd() {
   [ -f "$HOME/cann_infinite/bin/sshd-paramiko.py" ] || return 0
   alive_port 2222 && return 0
   ensure_paramiko
+  # 端口可能被上一个僵死的 sshd 占着（进程在但没监听），先清理
+  if ! alive_port 2222; then
+    pkill -9 -f sshd-paramiko 2>/dev/null || true
+    sleep 1
+  fi
   # sshd 的 ssh-pass 若丢失（快照未恢复），补一个默认值，避免"进程在但认证失败"
   if [ ! -s "$STATE/ssh-pass" ]; then
     printf 'atom' > "$STATE/ssh-pass" && chmod 600 "$STATE/ssh-pass"
