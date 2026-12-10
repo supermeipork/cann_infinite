@@ -17,6 +17,25 @@ mkdir -p "$STATE"
 
 collect() {
   rm -f "$STATE"/userdata.tar*
+  # ---- 工作区 + dsh 用户态：始终采集（小体积、关键） ----
+  tar -C "$HOME_DIR" -czf "$STATE/dsh-home.tgz" .dsh 2>/dev/null || true
+  WORKSPACE_DIRS="fiftyevaluation test_fjnu test_persubmit work workspace"
+  local ws_list=""
+  for d in $WORKSPACE_DIRS; do [ -d "$HOME_DIR/$d" ] && ws_list="$ws_list $d"; done
+  if [ -n "$ws_list" ]; then
+    tar -C "$HOME_DIR" -czf "$STATE/workspace.tgz" \
+      --exclude='*/build' --exclude='*/node_modules' --exclude='*/.git' \
+      --exclude='*.o' --exclude='*.so' --exclude='*.run' --exclude='*.tgz' \
+      $ws_list 2>/dev/null || true
+    WCK=$(stat -c%s "$STATE/workspace.tgz" 2>/dev/null || echo 0)
+    if [ "$WCK" -gt 52428800 ]; then
+      echo "!! workspace 快照 ${WCK} 字节 >50MB，已跳过"
+      rm -f "$STATE/workspace.tgz"
+    else
+      echo "workspace 快照 $(( WCK / 1024 ))KB（$ws_list）"
+    fi
+  fi
+
   if [ "${SNAPSHOT_FULL:-0}" != "1" ]; then
     echo "跳过 userdata 大包（SNAPSHOT_FULL=1 可开启）"
     return 0
@@ -27,8 +46,6 @@ collect() {
       --exclude='./.local/lib' --exclude='./.local/share' --exclude='./selfgz*' --exclude='./.npm' --exclude='./.node-gyp' --exclude='./.cache' \
       -C "$HOME_DIR" -czf "$TAR" . 2>/dev/null
 
-  # dsh 用户态单独打小包（凭据、profiles、插件），保证每次开机都能恢复
-  tar -C "$HOME_DIR" -czf "$STATE/dsh-home.tgz" .dsh 2>/dev/null || true
 
   local mb=$(( $(stat -c%s "$TAR" 2>/dev/null || echo 0) / 1048576 ))
   if [ "$mb" -gt "$MAX_MB" ]; then
@@ -61,6 +78,12 @@ collect() {
   ls -lh "$TAR" "$STATE/pip.txt" 2>/dev/null | awk '{print $5, $9}'
 }
 
+restore_workspace() {
+  [ -f "$STATE/workspace.tgz" ] || return 0
+  echo "恢复工作区代码（$(du -h "$STATE/workspace.tgz" | cut -f1)）"
+  tar -C "$HOME_DIR" -xzpf "$STATE/workspace.tgz" 2>/dev/null || true
+}
+
 restore_dsh_home() {
   [ -f "$STATE/dsh-home.tgz" ] || return 0
   echo "恢复 ~/.dsh（凭据 / profiles / 插件）"
@@ -69,6 +92,7 @@ restore_dsh_home() {
 
 restore() {
   restore_dsh_home
+  restore_workspace
   if [ -s "$STATE/ttyd-pass" ]; then
     mkdir -p "$HOME_DIR/.dshweb" && cp -f "$STATE/ttyd-pass" "$HOME_DIR/.dshweb/ttyd-pass" && chmod 600 "$HOME_DIR/.dshweb/ttyd-pass"
     echo "已恢复 ttyd 密码"

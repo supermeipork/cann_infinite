@@ -107,3 +107,99 @@ systemctl --user restart labctl
 | **SSH_ONLY=1** | **1.3~2.3 min** | **只有 SSH** |
 
 如果只 `ssh nb`，开 SSH_ONLY=1 能省约 **2 分钟**。
+
+---
+
+## 8. 工作区代码的同步（存储侧同样重要）
+
+### 8.1 之前没同步
+
+`state_sync.sh` 只采集 `~/.dsh`（会话/插件/凭据），**工作区代码从未进快照**。
+一旦实例回收，`/opt/atomgit/*` 下的项目代码全部消失。
+
+### 8.2 现在纳入快照
+
+```bash
+WORKSPACE_DIRS="fiftyevaluation test_fjnu test_persubmit work workspace"
+tar -czf workspace.tgz \
+  --exclude='*/build' --exclude='*/node_modules' --exclude='*/.git' \
+  --exclude='*.o' --exclude='*.so' --exclude='*.run' --exclude='*.tgz' \
+  $ws_list
+```
+
+实测：
+
+```
+fiftyevaluation  28 MB
+test_fjnu        66 MB
+test_persubmit   18 MB
+压缩后 workspace.tgz   24 MB ✅（< 50MB 上限）
+```
+
+### 8.3 同步节奏
+
+| 环节 | 间隔 | 说明 |
+|---|---|---|
+| 容器内采集 | **120 秒** | `sync.interval` |
+| 拉回本地 | 同一次 | 按 size 去重，没变就跳过 |
+| 恢复到新实例 | 启动时 | `state_sync.sh restore` 解开 |
+
+**最坏情况：丢最后 2 分钟内的改动。**
+
+### 8.4 体积上限
+
+```bash
+MAX = 50 MB
+超过 → 打警告并跳过（不要往 HOME 里放大数据集/模型）
+```
+
+当前 24MB 在安全范围内。如果以后加了大数据，会被自动跳过并告警。
+
+### 8.5 排除规则（避免体积爆炸）
+
+```
+*/build      编译产物
+*/node_modules
+*/.git
+*.o *.so    目标文件
+*.run       安装包
+*.tgz       其它归档
+```
+
+### 8.6 想更快同步？
+
+改 `config.yaml`：
+
+```yaml
+sync:
+  interval: 60      # 60 秒（默认 120）
+```
+
+代价：上传/下载频率翻倍，contents API 是窄带（~1MB/s），24MB 一次约 24 秒。
+**120 秒是性价比最优。**
+
+### 8.7 SSH_ONLY 模式下工作区还同步吗
+
+**同步。** `workspace.tgz` 和 `dsh-home.tgz` 是两条独立支线：
+
+| 模式 | dsh-home | workspace | 恢复窗口 |
+|---|---|---|---|
+| SSH_ONLY=0 | ✅ | ✅ | 2.5~4 min |
+| SSH_ONLY=1 | ✅ | ✅ | 1.3~2.3 min |
+
+SSH_ONLY 只是跳过 187MB 的 dsh 依赖，**不影响工作区快照**。
+
+## 9. 完整数据流
+
+```
+容器 ~/fiftyevaluation  ┐
+容器 ~/test_fjnu        ├─ tar ─► workspace.tgz 24MB ─┐
+容器 ~/test_persubmit   ┘                            │
+容器 ~/.dsh（会话/插件）─ tar ─► dsh-home.tgz 1.4MB ─┼─► contents API
+容器 ~/.dshweb/*        ──────► 单个小文件 ──────────┘        │
+                                                            ▼
+                                                     WSL state/userdata/
+                                                            │
+                                              实例回收后 ────┘
+                                                            ▼
+                                              tar -xzf → 新容器

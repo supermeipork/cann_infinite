@@ -490,6 +490,9 @@ class Supervisor:
                 f = self.sync_dir / name
                 if f.exists():
                     pairs.append((f, f"labstate/{name}"))
+            ws = self.sync_dir / "workspace.tgz"
+            if ws.exists():
+                pairs.append((ws, "labstate/workspace.tgz"))
             ttyd_bin = self.sync_dir / "ttyd.bin"
             ttyd_pw = self.sync_dir / "ttyd-pass"
             if ttyd_bin.exists():
@@ -587,6 +590,7 @@ class Supervisor:
             k.close()
         for remote, name in (("labstate/opt-dsh.tar.gz", "opt-dsh.tar.gz"),
                              ("labstate/dsh-home.tgz", "dsh-home.tgz"),
+                             ("labstate/workspace.tgz", "workspace.tgz"),
                              ("labstate/pip.txt", "pip.txt"),
                              ("labstate/baseline.txt", "baseline.txt"),
                              ("labstate/meta.json", "meta.json")):
