@@ -30,6 +30,7 @@
 | [`12-cann-parity.md`](12-cann-parity.md) | **CANN 9.1.0 对齐判题机 + DVPP 缺口解法** |
 | [`13-cann-mode.md`](13-cann-mode.md) | **模式切换**：9.1.0（判题机对齐）vs 9.2.1（省事，当前） |
 | [`14-window-optimization.md`](14-window-optimization.md) | **恢复窗口期**：第一性原理分析 + SSH_ONLY 快路径 |
+| [`15-ssh-hardening.md`](15-ssh-hardening.md) | **SSH 稳定性重构**：paramiko → OpenSSH，5 个根因逐个拆解 |
 
 ### 数据与日志
 
