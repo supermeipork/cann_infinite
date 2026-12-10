@@ -125,7 +125,9 @@ class Supervisor:
         self.sync_dir = (root / sy.get("dir", "state/userdata"))
         self.sync_dir.mkdir(parents=True, exist_ok=True)
         self.sync_use_artifact = bool(sy.get("use_artifact", False))
-        self.use_parts = bool(sy.get("use_parts", False))   # 离线兜底才回传 177MB 分片
+        self.use_parts = bool(sy.get("use_parts", False))
+        # SSH_ONLY：只恢复 sshd 所需的最小集合，跳过 dsh/cloudflared/agent-api
+        self.ssh_only = bool((cfg.get("bootstrap", {}) or {}).get("env", {}).get("SSH_ONLY") == "1")   # 离线兜底才回传 177MB 分片
         self._last_sync = 0.0
         self._restored_at = 0.0
         self._last_stack_check = 0.0
@@ -644,6 +646,22 @@ class Supervisor:
         def work():
             try:
                 self._upload_repo(base)      # 内部按内容 hash 去重
+                if self.ssh_only:
+                    # 快路径：只要仓库 + dsh-home(含 ssh-pass) + paramiko + 起 sshd
+                    self._sync_restore(base)
+                    k = KernelExec(base, self.cookies, fresh=True)
+                    try:
+                        k.shell("mkdir -p $HOME/cann_infinite && "
+                                "tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null; "
+                                "chmod +x $HOME/cann_infinite/bin/*.sh $HOME/cann_infinite/bin/*.py 2>/dev/null; "
+                                "sudo -n /opt/venv/bin/pip install -q --no-warn-script-location paramiko 2>&1 | tail -1; "
+                                "SSH_ONLY=1 bash $HOME/cann_infinite/bin/dshstack.sh start; "
+                                "sleep 4; (exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && echo sshd_up || echo sshd_down",
+                                timeout=180)
+                        log.info("SSH_ONLY 快路径完成")
+                    finally:
+                        k.close()
+                    return
                 try:
                     self._ensure_cloudflared(base)
                 except Exception as e:  # noqa: BLE001

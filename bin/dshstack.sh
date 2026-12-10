@@ -167,8 +167,19 @@ ensure_tunnel() {
   grep -qi "Registered tunnel connection" "$CF_LOG" && log "tunnel up" || log "tunnel 尚未注册"
 }
 
+# SSH_ONLY=1：只保 sshd，不起 dsh/网关/ttyd/agent-api（窗口期最短）
+SSH_ONLY="${SSH_ONLY:-0}"
+
 watch() {
   ensure_repo
+  if [ "$SSH_ONLY" = "1" ]; then
+    # 快路径：ssh 只需要 4 个东西 —— 仓库、python、paramiko、ssh-pass
+    start_sshd
+    while true; do
+      alive_port 2222 || { log "sshd 不在，拉起"; start_sshd || true; }
+      sleep 10
+    done
+  fi
   while true; do
     alive_port "$PORT"       || { log "dsh web 不在，拉起";        start_web || true; }
     alive_port "$GATE_PORT" || { log "gateway 不在，拉起";        start_gate || true; }
