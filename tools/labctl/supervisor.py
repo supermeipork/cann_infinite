@@ -720,53 +720,123 @@ class Supervisor:
                             return
                         log.warning("SSH_ONLY 健康检查异常: %s", e)
 
-                    # 1) 只推 home 快照（含 ssh-pass/ssh-user），不推 dsh 分片
+                    # ── 流水线：小文件先走（sshd 最早可用），cloudflared 压缩包并行 ──
                     try:
+                        import threading as _th
                         k = KernelExec(base, self.cookies, fresh=True)
                         try:
-                            # 1a) 先推 slim 包（必须，解压出 dshstack/sshd）
                             slim = self.sync_dir / "cann_infinite_slim.tgz"
                             if not slim.exists():
-                                # 本地没有就现场打包
-                                import subprocess, tempfile
+                                import subprocess
                                 repo = self.root.parent / "cann_infinite_repo"
                                 if (repo / "bin").exists():
                                     subprocess.run(["tar", "-C", str(repo), "-czf", str(slim),
                                                     "--exclude=assets/dsh-parts", "--exclude=assets/cf",
                                                     "--exclude=docs", "--exclude=.git", "."],
                                                    capture_output=True)
+
+                            # ── A 组：sshd 依赖（约 10.5MB，5 并发）──
+                            a_items = []
                             if slim.exists():
-                                self._push_file(base, slim, "cann_infinite_slim.tgz", k)
-                                log.info("SSH_ONLY: slim 包已推 %.1fMB", slim.stat().st_size / 1048576)
-                            else:
-                                log.error("SSH_ONLY: 本地没有 slim 包，跳过（无法起 sshd）")
-                            # 1b) 推 home 快照（含 ssh-pass）
-                            home = self.sync_dir / "dsh-home.tgz"
-                            if home.exists():
-                                self._push_file(base, home, "labstate/dsh-home.tgz", k)
-                            for name in ("ssh-pass", "ssh-user", "ssh_host_ed25519_key"):
-                                f = self.sync_dir / name
-                                if f.exists():
-                                    self._push_file(base, f, f"labstate/{name}", k)
-                            # sshd 运行时（OpenSSH 二进制+依赖），3MB。容器 overlay 每次清空，必须带
+                                a_items.append((slim, "cann_infinite_slim.tgz"))
                             rt = self.sync_dir / "sshd_rt.tgz"
                             if rt.exists():
-                                self._push_file(base, rt, "labstate/sshd_rt.tgz", k)
-                                log.info("SSH_ONLY: sshd 运行时已推 %.1fMB", rt.stat().st_size / 1048576)
-                            # Cloudflare 凭据（cert.pem / tunnel json / config），/opt/atomgit 清空后必推
-                            for name, local in (
-                                ("cert.pem", None),
-                                ("cf-config.yml", None),
-                                ("d20a87aa-4dc6-4b00-bb90-66ad0369425a.json", None),
-                            ):
-                                src = self.sync_dir / name
-                                if not src.exists() and local:
-                                    src = local
-                                if src.exists():
-                                    if self._push_file(base, src, f"cfstate/{name}", k):
-                                        log.info("SSH_ONLY: 凭据 %s 已推", name)
-                                else:
+                                a_items.append((rt, "labstate/sshd_rt.tgz"))
+                            home = self.sync_dir / "dsh-home.tgz"
+                            if home.exists():
+                                a_items.append((home, "labstate/dsh-home.tgz"))
+                            for name in ("ssh-pass", "ssh-user", "ssh_host_ed25519_key",
+                                         "cert.pem", "cf-config.yml",
+                                         "d20a87aa-4dc6-4b00-bb90-66ad0369425a.json"):
+                                f = self.sync_dir / name
+                                if f.exists():
+                                    dest = f"cfstate/{name}" if name in (
+                                        "cert.pem", "cf-config.yml",
+                                        "d20a87aa-4dc6-4b00-bb90-66ad0369425a.json") else f"labstate/{name}"
+                                    a_items.append((f, dest))
+                                elif name in ("cf-config.yml",):
                                     log.warning("SSH_ONLY: 本地缺 %s（隧道会起不来）", name)
+
+                            # ── B 组：cloudflared 压缩包（18MB，5 并发）在后台线程推 ──
+                            cfg_parts = sorted(self.sync_dir.glob("cfg.part-*"))
+                            cf_done = _th.Event()
+
+                            def _push_cf():
+                                try:
+                                    if cfg_parts:
+                                        self._push_files_parallel(
+                                            base, [(p_, f"labstate/{p_.name}") for p_ in cfg_parts],
+                                            workers=5)
+                                        log.info("SSH_ONLY: cloudflared 压缩包已推 %.1fMB",
+                                                 sum(p_.stat().st_size for p_ in cfg_parts) / 1048576)
+                                except Exception as e:  # noqa: BLE001
+                                    log.warning("cloudflared 推送失败: %s", e)
+                                finally:
+                                    cf_done.set()
+
+                            _th.Thread(target=_push_cf, daemon=True).start()
+
+                            # cfstate 目录先建好（并发 PUT 到不存在的目录会失败）
+                            cf_items = [(f_, d_) for f_, d_ in a_items if d_.startswith("cfstate/")]
+                            a_items = [(f_, d_) for f_, d_ in a_items if not d_.startswith("cfstate/")]
+                            try:
+                                k.exec("import pathlib; pathlib.Path('/opt/atomgit/cfstate').mkdir(parents=True, exist_ok=True)",
+                                       timeout=30)
+                                k.exec("import pathlib; pathlib.Path('/opt/atomgit/labstate').mkdir(parents=True, exist_ok=True)",
+                                       timeout=30)
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                            # A 组并发推
+                            if a_items:
+                                self._push_files_parallel(base, a_items, workers=5)
+                                log.info("SSH_ONLY: 关键文件已推 %.1fMB",
+                                         sum(f_.stat().st_size for f_, _ in a_items) / 1048576)
+                            # 凭据串行推（3 个小文件，不占时间）
+                            for f_, d_ in cf_items:
+                                ok_p = self._push_file(base, f_, d_, k)
+                                log.info("SSH_ONLY: 凭据 %s -> %s", d_, "OK" if ok_p else "失败")
+
+                            # ── A 组推完就立刻起 sshd（不等 cloudflared）──
+                            rc, out = k.shell(
+                                "mkdir -p $HOME/cann_infinite\n"
+                                "bash $HOME/cann_infinite/bin/dshstack.sh ensure_repo 2>/dev/null || "
+                                "{ rm -rf $HOME/cann_infinite; mkdir -p $HOME/cann_infinite; "
+                                "  tar xzf $HOME/cann_infinite_slim.tgz -C $HOME/cann_infinite 2>/dev/null; }\n"
+                                "chmod +x $HOME/cann_infinite/bin/*.sh $HOME/cann_infinite/bin/*.py 2>/dev/null || true\n"
+                                "bash $HOME/cann_infinite/bin/dshstack.sh start_sshd 2>&1 | tail -3\n"
+                                "for i in 1 2 3 4 5 6 7 8; do sleep 1; "
+                                "(exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null && { echo sshd_up; break; }; done\n",
+                                timeout=120)
+                            log.info("SSH_ONLY sshd rc=%s | %s", rc,
+                                     (out or "").replace("\n", " ")[-120:])
+
+                            # ── 等 cloudflared 推完 → 解压 → 起隧道 ──
+                            if not cf_done.wait(180):
+                                log.warning("SSH_ONLY: cloudflared 推送超时")
+                            if cfg_parts:
+                                rc2, out2 = k.shell(
+                                    "mkdir -p $HOME/tunnel $HOME/cfstate\n"
+                                    "[ -s $HOME/tunnel/cloudflared ] || { "
+                                    "  cat $HOME/labstate/cfg.part-* | gunzip > $HOME/tunnel/cloudflared.new 2>/dev/null && "
+                                    "  chmod +x $HOME/tunnel/cloudflared.new && mv -f $HOME/tunnel/cloudflared.new $HOME/tunnel/cloudflared; }\n"
+                                    "chmod +x $HOME/tunnel/cloudflared 2>/dev/null\n"
+                                    "echo cf_size=$(stat -c%s $HOME/tunnel/cloudflared 2>/dev/null || echo 0)\n"
+                                    # 杀掉所有残留隧道进程（多进程会抢注册、互相踢下线）
+                                    "for _t in $(pgrep -f 'tunnel --config' 2>/dev/null); do "
+                                    "  [ \"$_t\" = \"$$\" ] && continue; [ \"$_t\" = \"$PPID\" ] && continue; "
+                                    "  kill -9 \"$_t\" 2>/dev/null; done; sleep 1\n"
+                                    "rm -f $HOME/.dshweb/tunnel.pid\n"
+                                    "setsid -f $HOME/tunnel/cloudflared tunnel --config $HOME/cfstate/cf-config.yml run "
+                                    "> $HOME/.dshweb/cf.log 2>&1\n"
+                                    "for i in $(seq 1 20); do sleep 1; "
+                                    "  grep -q 'Registered tunnel connection' $HOME/.dshweb/cf.log 2>/dev/null && break; done\n"
+                                    "echo registered=$(grep -c 'Registered tunnel connection' $HOME/.dshweb/cf.log 2>/dev/null || echo 0)\n"
+                                    "echo tunnels=$(pgrep -c -f 'tunnel --config' 2>/dev/null || echo 0)\n"
+                                    "for _t in $(pgrep -f 'tunnel --config'); do echo $_t > $HOME/.dshweb/tunnel.pid; break; done\n",
+                                    timeout=120)
+                                log.info("SSH_ONLY 隧道: %s",
+                                         (out2 or "").replace("\n", " ")[-120:])
                             log.info("SSH_ONLY 推送完成 %.1fs", _now() - t0)
 
                             # 2) 解压仓库 + 交给 dshstack 起真 sshd（内部会处理运行时/密码/hostkey）

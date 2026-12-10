@@ -202,7 +202,6 @@ CFG
     local oldpid; oldpid=$(cat "$STATE/sshd.pid" 2>/dev/null)
     case "$oldpid" in ''|*[!0-9]*) : ;; *) as_root kill -9 "$oldpid" 2>/dev/null || true ;; esac
     rm -f "$STATE/sshd.pid"
-    sleep 1
   fi
   # 兼容：清理可能残留的 paramiko 版（按脚本路径精确匹配，排除自身）
   for _p in $(pgrep -f 'cann_infinite/bin/sshd-paramiko[.]py' 2>/dev/null); do
@@ -210,11 +209,10 @@ CFG
     [ "$_p" = "$PPID" ] && continue
     as_root kill -9 "$_p" 2>/dev/null || true
   done
-  sleep 1
 
   # 7) 起服务
   as_root /usr/sbin/sshd -f "$cfg" || { log "!! sshd 启动失败"; return 1; }
-  sleep 2
+  sleep 1
   if alive_port 2222; then
     log "sshd(OpenSSH) up :2222"
   else

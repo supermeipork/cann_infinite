@@ -31,7 +31,8 @@
 | [`13-cann-mode.md`](13-cann-mode.md) | **模式切换**：9.1.0（判题机对齐）vs 9.2.1（省事，当前） |
 | [`14-window-optimization.md`](14-window-optimization.md) | **恢复窗口期**：第一性原理分析 + SSH_ONLY 快路径 |
 | [`15-ssh-hardening.md`](15-ssh-hardening.md) | **SSH 稳定性重构**：paramiko → OpenSSH，11 个根因逐个拆解 |
-| [`16-reboot-flow.md`](16-reboot-flow.md) | **每次重启的完整流程与耗时**（5 阶段 + 优化空间） |
+| [`16-reboot-flow.md`](16-reboot-flow.md) | **每次重启的完整流程与耗时**（5 阶段） |
+| [`17-window-extreme.md`](17-window-extreme.md) | **窗口期极限优化**：74.5s → 16s，完整重启 2min → 40s |
 
 ### 数据与日志
 
