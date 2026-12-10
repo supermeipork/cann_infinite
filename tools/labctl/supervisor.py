@@ -682,14 +682,28 @@ class Supervisor:
                             _rc, _out = k0.shell(
                                 "P=$(pgrep -c -f '[s]shd -f' 2>/dev/null || echo 0); "
                                 "L=$(awk 'NR>1 && $2 ~ /:08AE$/ && $4==\"0A\"' /proc/net/tcp 2>/dev/null | wc -l); "
-                                "B=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2222; head -c 20 <&3' 2>/dev/null | grep -c SSH-); "
+                                "B=$(/opt/venv/bin/python -c \"import socket,sys;s=socket.socket();s.settimeout(4);\n"
+                                "ok=s.connect_ex(('127.0.0.1',2222))==0\n"
+                                "d=s.recv(64) if ok else b''\n"
+                                "print(1 if d.startswith(b'SSH-') else 0)\" 2>/dev/null || echo 0); "
                                 "T=$(pgrep -c -f '[t]unnel --config' 2>/dev/null || echo 0); "
                                 "echo \"proc=$P listen=$L banner=$B tunnel=$T\"",
                                 timeout=40)
                             line = (_out or "").strip()
                             log.info("SSH_ONLY 健康: %s", line)
-                            if "listen=0" not in line and "banner=0" not in line and "tunnel=0" not in line:
-                                log.info("SSH_ONLY 全部健康，跳过自愈")
+                            # 版本是否落后（落后就必须部署，不能因为健康就跳过）
+                            _rc2, _vout = k0.shell(
+                                "echo \"have=$(cat /opt/atomgit/cann_infinite/VERSION 2>/dev/null)\"; "
+                                "echo \"want=$(tar -xzOf /opt/atomgit/cann_infinite_slim.tgz ./VERSION 2>/dev/null | head -1)\"",
+                                timeout=40)
+                            have = want = ""
+                            for ln in (_vout or "").splitlines():
+                                if ln.startswith("have="): have = ln[5:].strip()
+                                elif ln.startswith("want="): want = ln[5:].strip()
+                            if want and have != want:
+                                log.info("SSH_ONLY 版本落后 (%s -> %s)，强制部署", have or "空", want)
+                            elif "listen=0" not in line and "banner=0" not in line and "tunnel=0" not in line:
+                                log.info("SSH_ONLY 全部健康且版本一致(%s)，跳过自愈", have)
                                 if self._restored_at == 0:
                                     self._restored_at = _now()
                                 return

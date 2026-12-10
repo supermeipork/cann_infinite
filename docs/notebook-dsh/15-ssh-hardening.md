@@ -234,3 +234,67 @@ proc=1 listen=1 banner=1 tunnel=1 → 跳过自愈
 | **不要用 pkill -f** | 执行脚本自身也在匹配范围内，`rc=-15` 是经典症状 |
 | **三层健康检查缺一不可** | 进程存在 ≠ 端口监听 ≠ 能握手 |
 | **纯 Python sshd 不可用于生产** | paramiko 在高并发/隧道场景下会丢 listen socket，无法通过补丁根治 |
+
+---
+
+## 12. 缺陷 9 · `/dev/tcp` 在 dash 下是假阴性
+
+`k.shell()` 用的是 `/bin/sh -c`，在 Ubuntu 上是 **dash**，**不支持 `/dev/tcp`**。
+
+```bash
+(exec 3<>/dev/tcp/127.0.0.1/2222) && echo UP || echo DOWN
+# dash 下永远输出 DOWN，但端口其实是通的
+```
+
+这导致：
+- 健康检查误判"不健康" → 触发不必要的重启
+- 我也被这个假阴性误导，以为 sshd 挂了
+
+修法：健康检查一律用 python socket，并**真的读 banner**：
+
+```python
+s = socket.socket(); s.settimeout(4)
+ok = s.connect_ex(('127.0.0.1', 2222)) == 0
+d = s.recv(64) if ok else b''
+print(1 if d.startswith(b'SSH-') else 0)
+```
+
+正确的健康输出：
+
+```
+proc=1 listen=1 banner=1 tunnel=1
+2222: UP | banner: b'SSH-2.0-OpenSSH_8.9p'
+```
+
+## 13. 缺陷 10 · 健康就永不更新代码
+
+修好健康检查后出现新问题：**一直健康 → 跳过自愈 → 永远不部署新代码**。
+
+修法：健康检查里**同时比对版本**，版本落后就强制部署：
+
+```
+SSH_ONLY 健康: proc=1 listen=1 banner=1 tunnel=1
+SSH_ONLY 版本落后 (2026-12-10-r7 -> 2026-12-10-r9)，强制部署
+```
+
+判定顺序：**版本一致 且 三层健康 → 才跳过**。
+
+## 14. 最终状态
+
+| 项 | 值 |
+|---|---|
+| sshd | `/usr/sbin/sshd` (OpenSSH 8.9p1) |
+| 端口 | 2222，banner `SSH-2.0-OpenSSH_8.9p` |
+| 用户 | `atomgit` |
+| 密码 | `atom`（`~/.dshweb/ssh-pass`） |
+| 运行时 | PVC 缓存 `/opt/atomgit/sshd_rt/sshd_rt.tgz` 2.9MB |
+| 健康检查 | proc / listen / banner / tunnel 四层 + VERSION 比对 |
+| 部署 | VERSION 不一致才重解，健康才跳过 |
+
+### 实测
+
+| 客户端 | 结果 |
+|---|---|
+| WSL 本机 | **8/8** |
+| 192.168.1.3 WSL | **10/10** |
+| 跨多个自愈周期 | 稳定（不再被自己搞挂） |
