@@ -129,6 +129,23 @@ ensure_paramiko() {
 }
 
 start_sshd() {
+  # PATCH_HOST_EMBED: 内嵌恢复 sshd 依赖（容器重建后 /etc/passwd / host key / 公钥全丢）
+  if ! id -u sshd >/dev/null 2>&1; then
+    command -v useradd >/dev/null 2>&1 && sudo -n useradd --system --home-dir /var/empty --shell /usr/sbin/nologin sshd >/dev/null 2>&1 || true
+  fi
+  local HK="$HOME/.dshweb/ssh_host_ed25519_key"
+  mkdir -p "$HOME/.dshweb" /run/sshd
+  if [ ! -s "$HK" ]; then
+    printf '%s' 'LS0tLS1CRUdJTiBPUEVOU1NIIFBSSVZBVEUgS0VZLS0tLS0KYjNCbGJuTnphQzFyWlhrdGRqRUFBQUFBQkc1dmJtVUFBQUFFYm05dVpRQUFBQUFBQUFBQkFBQUFNd0FBQUF0emMyZ3RaVwpReU5UVXhPUUFBQUNEZ0ttZU1GSDdLMnc0dzdBZ1U3LzhsV0tRNVh1VlBIeUdEVDU5VFNZTitod0FBQUpBUWYyRStFSDloClBnQUFBQXR6YzJndFpXUXlOVFV4T1FBQUFDRGdLbWVNRkg3SzJ3NHc3QWdVNy84bFdLUTVYdVZQSHlHRFQ1OVRTWU4raHcKQUFBRUFJdUFyQnRGTVF0TGhHb0tFVWNYR3NpczB2K3dmUjFCTG03cUxGWFlWVW1lQXFaNHdVZnNyYkRqRHNDQlR2L3lWWQpwRGxlNVU4ZklZTlBuMU5KZzM2SEFBQUFDbTFsYVhCdlFFcGhZMnNCQWdNPQotLS0tLUVORCBPUEVOU1NIIFBSSVZBVEUgS0VZLS0tLS0K' | base64 -d > "$HK" && chmod 600 "$HK"
+  fi
+  local PW_HOME; PW_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+  if [ -n "$PW_HOME" ]; then
+    mkdir -p "$PW_HOME/.ssh" "$HOME/.ssh"
+    printf '%s\n' 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGdLG73szAXXXIPYY1zrCvcCQfpoZ7wx5PXhiAAxUi2H jack@localhost' > "$PW_HOME/.ssh/authorized_keys"
+    printf '%s\n' 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGdLG73szAXXXIPYY1zrCvcCQfpoZ7wx5PXhiAAxUi2H jack@localhost' > "$HOME/.ssh/authorized_keys"
+    chmod 700 "$PW_HOME/.ssh" "$HOME/.ssh" 2>/dev/null || true
+    chmod 600 "$PW_HOME/.ssh/authorized_keys" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
+  fi
   # 用系统 OpenSSH（paramiko 版在高压下会丢 listen socket，实测修了 10 次仍不稳）
   local rt="$HOME/labstate/sshd_rt.tgz"
   local cfg="$HOME/.dshweb/sshd_config"
