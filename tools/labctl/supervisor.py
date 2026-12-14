@@ -1226,13 +1226,19 @@ dsh --version 2>&1 | head -1
             self._do_start(raw)
             return {"status": label, "action": "start"}
 
-        # 外网可达性检查（每 2 分钟）：https://<host>/ 必须 200/302
+        # 外网可达性检查（每 2 分钟）：SSH 443 端口可达
         if st == 1 and not self.ssh_only and _now() - getattr(self, "_last_url_check", 0) > 120:
             self._last_url_check = _now()
             try:
-                import requests as _rq
-                r = _rq.get("https://dsh.zhongmengdong.tech/", timeout=15, allow_redirects=False)
-                if r.status_code not in (200, 302):
+                import socket as _socket
+                # SSH-only: 直接探测 ssh banner，不再依赖 dsh.zhongmengdong.tech
+                try:
+                    _s = _socket.create_connection(("ssh.zhongmengdong.tech", 443), timeout=15)
+                    _s.close()
+                    _banner_ok = True
+                except Exception:
+                    _banner_ok = False
+                if not _banner_ok:
                     # 区分：隧道挂了 vs 服务没起
                     detail = ""
                     try:
